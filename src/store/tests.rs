@@ -171,6 +171,28 @@ fn sampling_time_travel_and_cleanup() {
 }
 
 #[test]
+fn timestamp_seeks_are_inclusive_and_skip_payloads() {
+    let dir = Temp::new();
+    let mut writer = dir.writer();
+    let reader = Store::open(&dir.path(), false).unwrap();
+    assert_eq!(reader.sample_time(0, i64::MAX, false).unwrap(), None);
+    for at in [10, 85, 300, 350] {
+        writer
+            .save(&snapshot(at), &[], &Settings::default())
+            .unwrap();
+    }
+    writer
+        .db
+        .exec("UPDATE snapshots SET data=x'ff'", &[])
+        .unwrap();
+    assert_eq!(reader.sample_time(11, 349, false).unwrap(), Some(85));
+    assert_eq!(reader.sample_time(11, 349, true).unwrap(), Some(300));
+    assert_eq!(reader.sample_time(85, 85, false).unwrap(), Some(85));
+    assert_eq!(reader.sample_time(86, 299, true).unwrap(), None);
+    assert_eq!(reader.sample_time(350, 10, false).unwrap(), None);
+}
+
+#[test]
 fn prune_oldest_to_budget() {
     let dir = Temp::new();
     let mut store = dir.writer();
