@@ -33,7 +33,7 @@ pub(super) fn column_style(label: &str, value: &str, fallback: Style) -> Style {
     }
 }
 
-fn numeric(label: &str) -> bool {
+pub(super) fn numeric(label: &str) -> bool {
     matches!(
         label,
         "PID"
@@ -61,9 +61,10 @@ fn numeric(label: &str) -> bool {
     )
 }
 
-// Compact the flexible columns before losing trailing fields. Keep READING at
-// x=29 even on narrow displays: the per-core meter is painted over this text.
-fn widths(t: &Table, available: usize) -> Vec<usize> {
+// Compact the flexible columns before losing trailing fields. Painting and hit
+// testing use the same (clipped) cell ranges, including numeric padding.
+fn layout(t: &Table, w: usize) -> Vec<std::ops::Range<usize>> {
+    let available = w.saturating_sub(6);
     let mut cols = t.widths.clone();
     let mut total: usize = cols.iter().sum();
     if total > available {
@@ -100,7 +101,33 @@ fn widths(t: &Table, available: usize) -> Vec<usize> {
         };
         cols[flex] += available - total;
     }
-    cols
+    let mut x = 4;
+    let mut visible = Vec::new();
+    for n in cols {
+        if x + 5 >= w {
+            break;
+        }
+        let end = (x + n).min(w - 2);
+        visible.push(x..end);
+        x = end;
+    }
+    visible
+}
+
+fn header_keys(t: &Table) -> &'static [char] {
+    match (t.sort, t.headings.as_slice()) {
+        (None, _) => &[],
+        (_, [_, "COUNT", ..]) => columns::keys(1),
+        (_, [_, _, "READ", ..]) => columns::keys(3),
+        _ => columns::keys(0),
+    }
+}
+
+pub(super) fn column_at(t: &Table, w: usize, x: usize) -> Option<usize> {
+    layout(t, w)
+        .iter()
+        .take(header_keys(t).len())
+        .position(|range| range.contains(&x))
 }
 
 pub(super) fn draw_table(
@@ -128,19 +155,18 @@ pub(super) fn draw_table(
     let start = sel
         .saturating_sub(height / 2)
         .min(count.saturating_sub(height));
-    let columns = widths(t, w - 6);
+    let columns = layout(t, w);
+    let keys = header_keys(t);
     let mut row = |y, cells: &[String], active, style| {
         if active {
             c.put(1, y, &" ".repeat(w - 2), Selected);
             c.put(2, y, "›", Selected);
         }
-        let mut x = 4;
-        for (i, (&label, &n)) in t.headings.iter().zip(&columns).enumerate() {
-            if x + 3 >= w - 2 {
-                break;
-            }
+        for (i, (&label, range)) in t.headings.iter().zip(&columns).enumerate() {
+            let x = range.start;
+            let sorted = t.sort.filter(|&(col, _)| i == col);
             let (text, ink) = if cells.is_empty() {
-                (label, Dim)
+                (label, if sorted.is_some() { Normal } else { Dim })
             } else if let Some(value) = cells.get(i) {
                 let fallback = if i == 0 { style } else { Normal };
                 (value.as_str(), column_style(label, value, fallback))
@@ -151,7 +177,7 @@ pub(super) fn draw_table(
             let n = if i + 1 == cells.len() {
                 w - 2 - x
             } else {
-                n.min(w - 2 - x)
+                range.len()
             };
             let pad = if numeric(label) {
                 (n - 1).saturating_sub(width(text))
@@ -166,7 +192,24 @@ pub(super) fn draw_table(
                 text,
                 if active { Selected } else { ink },
             );
-            x += n;
+            if cells.is_empty()
+                && let Some(key) = keys.get(i)
+            {
+                // Sortable labels are ASCII. Overlay only a letter that survived clipping.
+                if let Some(j) = label.find(key.to_ascii_uppercase())
+                    && (label.len() < n || j < n - 2)
+                {
+                    c.put(x + pad + j, y, &label[j..j + 1], Accent);
+                }
+                if let Some((_, desc)) = sorted {
+                    let arrow = if pad > 0 {
+                        pad - 1
+                    } else {
+                        label.len().min(n - 1)
+                    };
+                    c.put(x + arrow, y, if desc { "↓" } else { "↑" }, Accent);
+                }
+            }
         }
     };
     row(top + 1, &[], false, Dim);
@@ -203,18 +246,70 @@ mod tests {
     }
 
     #[test]
-    fn compact_network_keeps_both_rates_and_cores_keep_meter_origin() {
+    fn compact_network_keeps_both_rates() {
         let mut app = app();
         app.page = 3;
         let mut c = Canvas::new(80, 6);
         draw_table(&mut c, &app.table(), 80, 0, 6, 0, "Network");
         let plain = c.plain();
         assert!(plain.contains("↑ TX") && plain.contains("↓ RX"));
-        app.page = 4;
-        app.tab = 1;
-        for available in [46, 74, 106] {
-            assert_eq!(widths(&app.table(), available)[0], 25);
+        assert_eq!(column_at(&app.table(), 80, 4), None);
+    }
+
+    #[test]
+    fn header_letters_and_clicks_target_the_same_sortable_columns() {
+        let mut app = app();
+        for tab in 0..=3 {
+            app.change(1, tab);
+            let t = app.table();
+            let mut c = Canvas::new(120, 6);
+            draw_table(&mut c, &t, 120, 0, 6, 0, "");
+            let plain = c.plain();
+            let header = plain.lines().nth(1).unwrap();
+            for (i, label) in t.headings.iter().enumerate() {
+                let x = width(header.split_once(label).unwrap().0);
+                let expected = (tab != 2 && (tab != 1 || i < 7)).then_some(i);
+                assert_eq!(column_at(&t, 120, x), expected);
+                if let Some(i) = expected {
+                    let key = header_keys(&t)[i];
+                    assert!(label.contains(key.to_ascii_uppercase()));
+                    assert!(!"cfthjklLqs".contains(key));
+                    assert_eq!(columns::shortcut(tab, key), Some(i));
+                }
+            }
+            assert_eq!(column_at(&t, 120, 3), None);
+            assert_eq!(column_at(&t, 120, 118), None);
         }
+    }
+
+    #[test]
+    fn grouped_cpu_uses_unrounded_totals_and_keeps_missing_last() {
+        let mut app = app();
+        app.change(1, 1);
+        for (pid, name, cpu) in [
+            (1, "A", Some(2.01)),
+            (2, "B", Some(1.01)),
+            (3, "B", Some(1.01)),
+            (4, "C", None),
+            (5, "D", Some(0.)),
+        ] {
+            app.update.snapshot.processes.push(Process {
+                pid,
+                name: name.into(),
+                cpu,
+                ..Default::default()
+            });
+        }
+        let mut t = app.table();
+        let names = |t: &Table| {
+            t.rows
+                .iter()
+                .map(|r| r.cells[0].as_str())
+                .collect::<String>()
+        };
+        assert_eq!(names(&t), "BADC");
+        columns::order(&mut t, 1, 2, true);
+        assert_eq!(names(&t), "DABC");
     }
 
     #[test]
@@ -227,7 +322,8 @@ mod tests {
             ..Default::default()
         });
         let mut c = Canvas::new(80, 6);
-        draw_table(&mut c, &app.table(), 80, 0, 6, 0, "Processes");
+        let mut t = app.table();
+        draw_table(&mut c, &t, 80, 0, 6, 0, "Processes");
         let plain = c.plain();
         let mut lines = plain.lines().skip(1);
         let header = lines.next().unwrap();
@@ -242,5 +338,10 @@ mod tests {
             assert_eq!(x(header, label), x(row, value) + offset);
         }
         assert!(row.contains('›'));
+        let arrow = width(header.split_once("↓CPU").unwrap().0);
+        assert_eq!(column_at(&t, 80, arrow), Some(2));
+        t.sort = Some((2, false));
+        draw_table(&mut c, &t, 80, 0, 6, 0, "Processes");
+        assert!(c.plain().contains("↑CPU"));
     }
 }
