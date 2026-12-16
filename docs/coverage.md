@@ -1,0 +1,31 @@
+# What Overtop can see
+
+## Interpreting observations
+
+`—` means unobserved, not zero. `open` is a device handle or a running device without a confirmed reader. `streaming` is an observed active input route, which may be muted or virtual. A reported label isn't a verified PID. Permission is shown separately, usually `unknown`; Overtop does not infer grants from usage or read private permission databases. **None seen · partial** means nothing was observed through the available sources, not a guarantee that the resource is idle.
+
+On Linux, `Input ×10` can be one compositor such as Hyprland holding ten different input-device paths open. Press `i` on **Privacy → Input** to see the paths and individual observation times. **History → Privacy** retains the separate events.
+
+| Area | Linux | macOS backend (not yet tested on hardware) |
+| --- | --- | --- |
+| Process and hardware | `/proc`, sysfs, root disk capacity and whole-device rates. Process CPU uses one core = 100%. GPU depends on DRM/driver counters; shared clients and VRAM may be unavailable. | Mach, sysctl, libproc, `ps`, `df`; no GPU, sensor or whole-disk throughput reporting. |
+| Audio and video | Active PipeWire graph links to recognizable microphone, desktop-audio, camera and screen sources; visible ALSA capture, V4L2 and input handles. | Core Audio input process status on supported versions; CoreMediaIO running video device where visible, not camera reader attribution. |
+| Coverage limits | No universal screenshot, direct compositor, X11 recording or clipboard-read audit. Wayland clipboard **format changes** only when supported; identical-format changes may be missed. | No general screen, screenshot, system-audio capture, direct input or clipboard monitor. |
+| Network | Local TCP/UDP socket tables, visible owners and TCP byte rates where available. Totals include interface traffic not attributable to a process. | Built-in `netstat`; interface and socket visibility and attribution vary. |
+| System | USB connections, XDG autostart/user unit file changes, suspend hints; opt-in journal warnings and errors, with metadata only. | Launch plist changes and optional diagnostic report counts, not a full unified-log reader. |
+
+On both platforms, `watch_path` opts into metadata changes on exact files/directories, not recursive content inspection. Access timestamps may be delayed or disabled and don't identify the reader. No clipboard contents, keystrokes, application arguments, microphone audio, camera images or screen frames are collected.
+
+## Network and findings
+
+The network pages use OS counters, **not a raw packet sniffer**. `Settings → Detailed packet counters` adds protocol counters and, on Linux where available, packet rates, average bytes/packet, TCP round-trip and segment-size summaries, and retransmits. These are not individual packet records. No payloads, reverse DNS queries, external lookups or remote telemetry. TCP rates need established sockets visible in consecutive samples. Shared sockets, UDP and short-lived connections may have no process rates. Totals count physical cards only, because VPN and bridge traffic also crosses one. Without a physical card they sum every interface except loopback.
+
+Findings include first-observed app/resource pairs in recent history, observed same-process access/upload overlap, CPU and upload thresholds, CPU/upload spikes relative to recent samples, and optional IP list matches. Thresholds and spikes must last ten seconds, so a shorter burst is **not** reported. Comparisons start after ten usable samples and reset on monitoring gaps. They are not a malware verdict. The optional `threat_list` is a **local** file up to 1 MiB with one literal IPv4/IPv6 address per line and `#` comments. No automatic list downloads. Desktop notices are generic, off by default and rate limited.
+
+## Data and retention
+
+The history database is private to the account (directory `0700`, database `0600`), **not encrypted by the app**. Paths, application names, device use and endpoints can be sensitive. Don't sync the directory or send complete JSON exports to untrusted agents. Use `OVERTOP_HOME` for an alternative private directory. [Settings and paths](service.md) includes all keys. The settings UI rewrites the config in canonical form; comments and custom formatting are not retained.
+
+Individual events are stored separately from compressed snapshots. The daemon stores snapshots approximately every ten seconds or on privacy, detection and monitoring events. It keeps one per minute after a day, one per 15 minutes after a week, then prunes by age (90 days by default) and size (5 GiB target, adjustable). Older samples are selected, not peak-preserving summaries. The SQLite working files can temporarily exceed the target. Short spikes may not appear in saved graphs.
+
+To clear data, stop the daemon, open Settings with `,` and go to Storage with `s`, select the category and follow the typed confirmation. The UI exits after successful deletion. Clearing an event category **does not** erase related data in snapshots or other events. Select `all` for all saved history. This is not forensic secure deletion.
