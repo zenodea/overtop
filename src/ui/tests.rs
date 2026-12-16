@@ -430,7 +430,7 @@ fn connection_tracks_the_socket_not_row_position() {
     let mut a = App::new(u, 0.);
     a.change(NETWORK, 0);
     a.inspect().unwrap();
-    let first = settled(&mut a, 112, 27);
+    let first = settled(&mut a, 109, 27);
     for text in [
         "Network / Connection",
         "rex  ·  PID 202",
@@ -558,7 +558,7 @@ fn process_shortcuts_and_clicks_sort_reverse_and_scope_text_filters() {
     a.handle(Char('s')).unwrap();
     assert!(a.filter_column.is_none() && a.query.is_empty());
     a.change(OVERVIEW, 2);
-    assert!(a.table().sort.is_none());
+    assert_eq!(a.table().sort, Some((1, false))); // the tree starts in its natural order
 }
 
 #[test]
@@ -698,4 +698,57 @@ fn the_listening_app_is_named_instead_of_the_sound_server() {
     a.handle(Key::Esc).unwrap();
     a.accept(next);
     assert!(settled(&mut a, 150, 40).contains("pipewire · microphone"));
+}
+
+#[test]
+fn the_sidebar_stays_on_every_section_of_a_page() {
+    let mut a = App::new(sample(now()), 0.);
+    for (page, titles) in [
+        (OVERVIEW, ["Privacy", "System", "Traffic"]),
+        (NETWORK, ["Traffic", "Sockets", "Listening Ports"]),
+    ] {
+        for tab in 0..tabs(page).len() {
+            a.change(page, tab);
+            let text = settled(&mut a, 150, 42);
+            let side: String = text
+                .lines()
+                .map(|l| l.chars().skip(110).collect::<String>() + "\n")
+                .collect();
+            for title in titles {
+                assert!(side.contains(title), "{page} {tab} {title}\n{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_tree_sorts_siblings_and_keeps_them_below_their_parent() {
+    let mut u = sample(now());
+    u.snapshot.processes = [
+        (1, 0, 0.),
+        (2, 1, 5.),
+        (3, 1, 9.),
+        (4, 2, 50.),
+        (5, 6, 1.),
+        (6, 5, 1.),
+    ]
+    .map(|(pid, ppid, cpu)| Process {
+        pid,
+        ppid,
+        cpu: Some(cpu),
+        ..Default::default()
+    })
+    .into();
+    let mut a = App::new(u, 0.);
+    a.change(OVERVIEW, 2);
+    let pids = |a: &App| {
+        a.table()
+            .rows
+            .iter()
+            .filter_map(|r| r.pid)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pids(&a), [1, 2, 4, 3, 5, 6]);
+    a.handle(Key::Char('C')).unwrap();
+    assert_eq!(pids(&a), [1, 3, 2, 4, 5, 6]);
 }

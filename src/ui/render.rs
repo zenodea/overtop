@@ -138,11 +138,9 @@ impl View {
         for y in [1, h - 2] {
             c.put(0, y, &"─".repeat(w), p.faint);
         }
-        if self.page < 2 && self.tab == 0 && w >= 110 {
+        if self.main(w) < w {
             c.put(w - 40, 1, "┬", p.faint);
-            if self.dock == 0 {
-                c.put(w - 40, h - 2, "┴", p.faint);
-            }
+            c.put(w - 40, h - 2, "┴", p.faint);
         }
         let used: Vec<_> = self
             .devices
@@ -322,16 +320,20 @@ impl App {
         if w < SMALLEST.0 || h < SMALLEST.1 {
             self.view.cramped(&mut c);
         } else {
+            self.view.covered = self.help;
+            let wide = self.view.main(w);
             // The page makes room for the panel, so nothing is ever covered.
             let dock = self.dialog.as_ref().filter(|_| !self.help).map_or(0., |d| {
-                let full = (d.tall(w) + 1).min(((h - 4) * 9 / 20).max(9));
+                let full = (d.tall(wide) + 1).min(((h - 4) * 9 / 20).max(9));
                 self.view.tween("dock", full as f64, 0.24, 0.)
             });
             let dock = dock.round() as usize;
-            self.view.dock = dock;
             c.h = h - dock;
             self.page(&mut c);
             (c.h, c.floor) = (h, h);
+            if !self.help {
+                self.view.sidebar(&mut c);
+            }
             self.bars(&mut c);
             if dock > 1
                 && let Some(dialog) = &mut self.dialog
@@ -444,7 +446,12 @@ impl App {
             } else {
                 "inspect"
             };
-            keys.extend([("j k", "move"), ("enter", enter)]);
+            keys.push(("j k", "move"));
+            if self.page < 2 {
+                keys.extend([("l", "open"), ("A-Z", "sort")]);
+            } else {
+                keys.push(("enter", enter));
+            }
         }
         if tabs(self.page).len() > 1 {
             keys.push(("s", "section"));

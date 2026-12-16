@@ -363,9 +363,8 @@ impl View {
     }
 
     pub fn overview(&self, b: &mut Canvas) {
-        let (w, h, p) = (b.w, b.h, palette());
-        let side = if w >= 110 { 38 } else { 0 };
-        let lw = w - if side > 0 { side + 3 } else { 0 };
+        let (w, h) = (b.w, b.h);
+        let lw = self.main(w);
         let full = if h >= 34 { 12 } else { 8 };
         let panel = self
             .tween(
@@ -381,30 +380,11 @@ impl View {
         if panel > 1 {
             self.details(b, (0, bottom - panel, lw, panel), bottom);
         }
-        if side == 0 {
-            return;
-        }
-        let x = w - side;
-        for y in 2..bottom {
-            b.put(x - 2, y, "│", p.faint);
-        }
-        let n = side;
-        let mut y = self.senses(b, x, 2, n);
-        y = self.gauges(b, x, y, n);
-        let left = bottom.saturating_sub(y);
-        if left >= 5 {
-            let th = if left >= 12 { 8 } else { left };
-            self.traffic(b, (x, y, n, th));
-            if left >= 12 {
-                self.feed(b, (x, y + th + 1, n, left - th - 1));
-            }
-        }
     }
 
     pub fn network(&self, b: &mut Canvas) {
         let (w, h, p) = (b.w, b.h - 1, palette());
-        let side = if w >= 110 { 38 } else { 0 };
-        let lw = w - if side > 0 { side + 3 } else { 0 };
+        let lw = self.main(w);
         let rows = self.conn_rows();
         let open = rows.iter().filter(|r| r.1.gone.is_none()).count();
         self.sections(b, lw, &format!("{open} open"));
@@ -482,14 +462,40 @@ impl View {
             }
             self.rates(b, end, y, c.rx, c.tx);
         }
-        if side == 0 {
+    }
+
+    /// Beside every table of a page, whichever section is open.
+    pub fn sidebar(&self, b: &mut Canvas) {
+        let x = self.main(b.w) + 3;
+        if x > b.w {
             return;
         }
-        let x = w - side;
-        for y in 2..h - 1 {
-            b.put(x - 2, y, "│", p.faint);
+        for y in 2..b.h - 2 {
+            b.put(x - 2, y, "│", palette().faint);
         }
-        let n = side;
+        if self.page == OVERVIEW {
+            self.machine(b, x, b.w - x);
+        } else {
+            self.sockets(b, x, b.w - x);
+        }
+    }
+
+    fn machine(&self, b: &mut Canvas, x: usize, n: usize) {
+        let bottom = b.h - 2;
+        let mut y = self.senses(b, x, 2, n);
+        y = self.gauges(b, x, y, n);
+        let left = bottom.saturating_sub(y);
+        if left >= 5 {
+            let th = if left >= 12 { 8 } else { left };
+            self.traffic(b, (x, y, n, th));
+            if left >= 12 {
+                self.feed(b, (x, y + th + 1, n, left - th - 1));
+            }
+        }
+    }
+
+    fn sockets(&self, b: &mut Canvas, x: usize, n: usize) {
+        let (h, p) = (b.h - 1, palette());
         self.traffic(b, (x, 2, n, 10));
         let mut y = 13;
         let mut states: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1027,7 +1033,7 @@ impl View {
         let hw = &self.snap.hardware;
         let load: Vec<_> = hw.load.iter().map(|v| format!("{v:.2}")).collect();
         let n = w / 2 - 1;
-        self.sections(b, n, &hw.cores.len().to_string());
+        self.section(b, 0, 2, n, "Cores", &hw.cores.len().to_string());
         let per = hw.cores.len().div_ceil(2).max(1);
         let halves = grid(2, 2, 2, n - 2, 3);
         for (i, v) in hw.cores.iter().enumerate() {

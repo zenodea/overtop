@@ -14,7 +14,7 @@ pub(super) struct View {
     pub shown: Option<World>,
     pub page: usize,
     pub tab: usize,
-    pub dock: usize, // rows taken by the panel at the bottom
+    pub covered: bool, // by the list of keys
     pub pick: [String; 5],
     pub side: [String; 2],         // what the two halves of System explain
     pub open: [bool; 5],           // the details panel of each page
@@ -122,7 +122,7 @@ impl View {
             shown: None,
             page: 0,
             tab: 0,
-            dock: 0,
+            covered: false,
             pick: ["", "", "heat:CPU", "Microphone", ""].map(String::from),
             side: ["heat:CPU", "Hardware"].map(String::from),
             open: [false; 5],
@@ -380,6 +380,12 @@ impl View {
             passed.reverse();
         }
         self.comet.extend(&passed);
+    }
+
+    /// How wide the tables are. What is left belongs to the sidebar, on every section.
+    pub fn main(&self, w: usize) -> usize {
+        let side = self.page <= NETWORK && w >= 110 && !self.covered;
+        w - if side { 41 } else { 0 }
     }
 
     pub fn section(&self, b: &mut Canvas, x: usize, y: usize, n: usize, title: &str, note: &str) {

@@ -4,11 +4,30 @@ use std::cmp::Ordering;
 
 pub(super) fn keys(kind: &str) -> &'static [char] {
     match kind {
-        // Process, pId, Cpu, Memory, gpU, Tx, Devices, usEr, State
-        "Processes" => &['P', 'I', 'C', 'M', 'U', 'T', 'D', 'e', 'S'],
-        // Process, pId, Read, Write, rX, Tx, thrEads, Nice
-        "I/O" => &['P', 'I', 'R', 'W', 'x', 'T', 'e', 'N'],
-        _ => &[], // Tree preserves parent/child order.
+        // Process, pId, Cpu, Memory, gpU, Rx, Tx, Devices, usEr, State
+        "Processes" | "Tree" => &['P', 'I', 'C', 'M', 'U', 'R', 'T', 'D', 'e', 'S'],
+        // Process, pId, thrEads, Nice, Read, Write, rX, Tx
+        "I/O" => &['P', 'I', 'e', 'N', 'R', 'W', 'x', 'T'],
+        // App, addRess, State, Pid, agE, Rx, Tx
+        "Listeners" => &['A', 'r', 'S', 'P', 'e', 'R', 'T'],
+        // Interface, receiVed, Sent, Drops, Errors, Rx, Tx
+        "Interfaces" => &['I', 'v', 'S', 'D', 'E', 'R', 'T'],
+        "Packets" => &['I', 'R', 'T', 'D', 'E'],
+        // hOst, Apps, Sockets
+        "Hosts" => &['o', 'A', 'S'],
+        "Diagnostics" => &['D', 'V'],
+        _ => &[],
+    }
+}
+
+/// The column a section is sorted by until another one is picked.
+pub(super) fn first(kind: &str) -> usize {
+    match kind {
+        "Processes" | "Hosts" => 2,
+        "I/O" => 4,
+        "Interfaces" => 5,
+        "Tree" | "Packets" => 1,
+        _ => 0,
     }
 }
 
@@ -17,7 +36,14 @@ pub(super) fn shortcut(kind: &str, key: char) -> Option<usize> {
 }
 
 pub(super) fn descending(kind: &str, col: usize) -> bool {
-    matches!((kind, col), ("Processes", 2..=5) | ("I/O", 2..=6))
+    match kind {
+        "Processes" | "Tree" => matches!(col, 2..=6),
+        "I/O" => matches!(col, 2 | 4..=7),
+        "Listeners" => matches!(col, 4..=6),
+        "Interfaces" | "Packets" => col > 0,
+        "Hosts" => col == 2,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -32,15 +58,15 @@ pub(super) fn number(p: &Process, kind: &str, col: usize) -> Option<Number> {
     use Number::*;
     Some(match (kind, col) {
         (_, 1) => Integer(p.pid.into()),
-        (_, 5) => Integer(p.tx_bps?),
-        ("Processes", 2) => Percent(p.cpu.filter(|v| v.is_finite())?),
-        ("Processes", 3) => Integer(p.ram),
-        ("Processes", 4) => Percent(p.gpu.filter(|v| v.is_finite())?),
-        ("I/O", 2) => Integer(p.read_bps?),
-        ("I/O", 3) => Integer(p.write_bps?),
-        ("I/O", 4) => Integer(p.rx_bps?),
-        ("I/O", 6) => Integer(p.threads.into()),
-        ("I/O", 7) => Priority(p.nice),
+        ("I/O", 2) => Integer(p.threads.into()),
+        ("I/O", 3) => Priority(p.nice),
+        ("I/O", 4) => Integer(p.read_bps?),
+        ("I/O", 5) => Integer(p.write_bps?),
+        ("I/O", 6) | ("Processes" | "Tree", 5) => Integer(p.rx_bps?),
+        ("I/O", 7) | ("Processes" | "Tree", 6) => Integer(p.tx_bps?),
+        ("Processes" | "Tree", 2) => Percent(p.cpu.filter(|v| v.is_finite())?),
+        ("Processes" | "Tree", 3) => Integer(p.ram),
+        ("Processes" | "Tree", 4) => Percent(p.gpu.filter(|v| v.is_finite())?),
         _ => return None,
     })
 }
@@ -58,7 +84,7 @@ fn compare<T: PartialOrd>(a: Option<T>, b: Option<T>, desc: bool) -> Ordering {
 
 fn text(row: &Row, col: usize) -> Option<&str> {
     match row.cells[col].as_str() {
-        "" | "—" => None,
+        "" | "—" | "-" => None,
         value => Some(value),
     }
 }
@@ -95,7 +121,7 @@ mod tests {
             read_bps: Some(u64::MAX),
             ..Default::default()
         };
-        for col in [2, 7] {
+        for col in [3, 4] {
             assert!(number(&a, "I/O", col) < number(&b, "I/O", col));
         }
     }

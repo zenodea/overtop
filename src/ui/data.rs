@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub(super) const PAGES: [&str; 7] = [
     "Overview", "Network", "System", "Privacy", "Graphs", "History", "Settings",
@@ -24,7 +24,6 @@ pub(super) fn tabs(page: usize) -> &'static [&'static str] {
             "Hosts",
             "Diagnostics",
         ],
-        SYSTEM => &["Cores", "Hardware", "Metrics"],
         HISTORY => &[
             "All",
             "Findings",
@@ -174,7 +173,8 @@ pub(super) enum Subject {
 
 #[derive(Default)]
 pub(super) struct Table {
-    pub sort: Option<(usize, bool)>,
+    pub sort: Option<(usize, bool)>, // the column, and whether it is turned around
+    pub keys: &'static [char],
     pub headings: Vec<&'static str>,
     pub widths: Vec<usize>,
     pub rows: Vec<Row>,
@@ -189,6 +189,12 @@ pub(super) struct Row {
     pub at: Option<i64>,
 }
 impl Table {
+    /// Sort by a column, and light the letters that do so.
+    fn order(&mut self, kind: &str, col: usize, reverse: bool) {
+        self.keys = columns::keys(kind);
+        self.sort = Some((col, reverse));
+        columns::order(self, kind, col, reverse);
+    }
     fn columns(&mut self, pairs: &[(&'static str, usize)]) {
         for (name, w) in pairs {
             self.headings.push(name);
@@ -208,12 +214,6 @@ impl Table {
     }
     fn metric(&mut self, name: &str, value: String) {
         self.add(vec![name.into(), value], Accent);
-    }
-    fn metric_rows(&mut self, metrics: &[Metric]) {
-        self.columns(&[("Metric", 30), ("Value", 30)]);
-        for m in metrics {
-            self.metric(&m.name, m.value.clone());
-        }
     }
     pub fn sources(&mut self, s: &Snapshot) {
         self.columns(&[("Source", 20), ("Coverage", 13), ("Evidence", 32)]);
@@ -271,86 +271,44 @@ pub(super) fn counted(name: &str, count: usize) -> String {
     }
 }
 fn process_table(t: &mut Table, s: &Snapshot, kind: &str, col: usize, reverse: bool) {
+    let flow = |v: Option<u64>| v.map_or_else(dash, |v| format!("{}/s", view::amount(v as f64)));
     let io = kind == "I/O";
     t.columns(&[("Process", 22), ("PID", 8)]);
     if io {
         t.columns(&[
+            ("Threads", 10),
+            ("Nice", 8),
             ("Read", 11),
             ("Write", 11),
-            ("Rx", 11),
-            ("Tx", 11),
-            ("Threads", 9),
-            ("Nice", 6),
+            ("Rx", 9),
+            ("Tx", 7),
         ]);
     } else {
         t.columns(&[
-            ("CPU", 9),
+            ("CPU", 18),
             ("Memory", 9),
-            ("GPU", 8),
-            ("Tx", 10),
-            ("Devices", 18),
-            ("User", 12),
-            ("State", 7),
+            ("GPU", 7),
+            ("Rx", 8),
+            ("Tx", 9),
+            ("Devices", 12),
+            ("User", 7),
+            ("State", 6),
         ]);
     }
-    let mut rows: Vec<(&Process, String)> = Vec::new();
-    if kind == "Tree" {
-        let mut children = BTreeMap::<u32, Vec<&Process>>::new();
-        let mut visited = std::collections::HashSet::new();
-        for p in &s.processes {
-            children.entry(p.ppid).or_default().push(p);
-        }
-        let pids: std::collections::HashSet<_> = s.processes.iter().map(|p| p.pid).collect();
-        let mut pending: Vec<_> = s
-            .processes
-            .iter()
-            .filter(|p| !pids.contains(&p.ppid) || p.pid == p.ppid)
-            .map(|p| (p, 0usize))
-            .collect();
-        while let Some((p, depth)) = pending.pop() {
-            if !visited.insert(p.pid) {
-                continue;
-            }
-            rows.push((
-                p,
-                if depth == 0 {
-                    String::new()
-                } else {
-                    format!("{}└ ", "  ".repeat(depth.min(6) - 1))
-                },
-            ));
-            if let Some(v) = children.get(&p.pid) {
-                pending.extend(v.iter().rev().map(|&child| (child, depth + 1)));
-            }
-        }
-        rows.extend(
-            s.processes
-                .iter()
-                .filter(|p| !visited.contains(&p.pid))
-                .map(|p| (p, String::new())),
-        );
-    } else {
-        rows.extend(s.processes.iter().map(|p| (p, String::new())));
-    }
-    for (p, prefix) in rows {
+    for p in &s.processes {
         let access = access_for(s, p.pid);
         let style = if access.is_empty() { Normal } else { Accent };
-        let mut cells = vec![format!("{prefix}{}", p.name), p.pid.to_string()];
+        let mut cells = vec![p.name.clone(), p.pid.to_string()];
         if io {
-            cells.extend([
-                rate(p.read_bps),
-                rate(p.write_bps),
-                rate(p.rx_bps),
-                rate(p.tx_bps),
-                p.threads.to_string(),
-                p.nice.to_string(),
-            ]);
+            cells.extend([p.threads.to_string(), p.nice.to_string()]);
+            cells.extend([p.read_bps, p.write_bps, p.rx_bps, p.tx_bps].map(flow));
         } else {
             cells.extend([
                 pct(p.cpu),
-                bytes(p.ram),
+                view::amount(p.ram as f64),
                 pct(p.gpu),
-                rate(p.tx_bps),
+                flow(p.rx_bps),
+                flow(p.tx_bps),
                 access,
                 p.user.clone(),
                 p.state.clone(),
@@ -360,10 +318,39 @@ fn process_table(t: &mut Table, s: &Snapshot, kind: &str, col: usize, reverse: b
         r.sort_value = columns::number(p, kind, col);
         r.pid = Some(p.pid);
     }
-    if kind != "Tree" {
-        t.sort = Some((col, columns::descending(kind, col) ^ reverse));
-        columns::order(t, kind, col, reverse);
+    t.order(kind, col, reverse);
+    if kind == "Tree" {
+        branch(t, s);
     }
+}
+/// Put every process below its parent. Siblings keep the order they were sorted into.
+fn branch(t: &mut Table, s: &Snapshot) {
+    let parent: HashMap<u32, u32> = s.processes.iter().map(|p| (p.pid, p.ppid)).collect();
+    let mut children = HashMap::<u32, Vec<usize>>::new();
+    let mut pending = vec![];
+    let pid = |i: usize, t: &Table| t.rows[i].pid.unwrap_or(0);
+    for i in 0..t.rows.len() {
+        let up = parent[&pid(i, t)];
+        if up == pid(i, t) || !parent.contains_key(&up) {
+            pending.push((i, 0));
+        } else {
+            children.entry(up).or_default().push(i);
+        }
+    }
+    pending.reverse();
+    let mut rows: Vec<_> = std::mem::take(&mut t.rows).into_iter().map(Some).collect();
+    while let Some((i, depth)) = pending.pop() {
+        let Some(mut row) = rows[i].take() else {
+            continue;
+        };
+        if depth > 0 {
+            row.cells[0].insert_str(0, &format!("{}└ ", "  ".repeat(depth.min(6) - 1)));
+        }
+        let below = row.pid.and_then(|pid| children.get(&pid));
+        pending.extend(below.into_iter().flatten().rev().map(|&i| (i, depth + 1)));
+        t.rows.push(row);
+    }
+    t.rows.extend(rows.into_iter().flatten()); // two that call each other parent
 }
 // Merge overlapping windows rather than adding concurrent readers' durations twice.
 pub(super) fn stream_summary(s: &Snapshot, events: &[Event], resource: &str) -> Option<String> {
@@ -431,74 +418,96 @@ pub(super) fn access_groups(s: &Snapshot, name: &str) -> Vec<Vec<usize>> {
     }
     groups
 }
-fn network(t: &mut Table, s: &Snapshot, kind: &str) {
+fn network(t: &mut Table, s: &Snapshot, kind: &str, col: usize) {
+    let sort = |r: &mut Row, values: &[Option<u64>]| {
+        let value = values.get(col).copied().flatten();
+        r.sort_value = value.map(columns::Number::Integer);
+    };
     match kind {
         "Listeners" => {
             t.columns(&[
-                ("App", 16),
-                ("PID", 8),
-                ("Type", 6),
+                ("App", 20),
                 ("Address", 24),
                 ("State", 14),
-                ("Tx", 10),
-                ("Rx", 10),
-                ("Peer", 22),
+                ("PID", 9),
                 ("Age", 10),
+                ("Rx", 9),
+                ("Tx", 7),
             ]);
+            // One program often listens many times on the same address.
+            let mut same = HashMap::new();
             for (index, c) in s.connections.iter().enumerate() {
-                if !matches!(c.state.as_str(), "LISTEN" | "UNCONN") {
-                    continue;
+                if matches!(c.state.as_str(), "LISTEN" | "UNCONN") {
+                    let key = (c.pid, &c.app, &c.protocol, &c.local, &c.state);
+                    same.entry(key).or_insert_with(Vec::new).push(index);
                 }
+            }
+            let mut groups: Vec<_> = same.into_values().collect();
+            groups.sort();
+            for group in groups {
+                let all = || group.iter().map(|&i| &s.connections[i]);
+                let c = &s.connections[group[0]];
+                let rx = all().filter_map(|c| c.rx_bps).reduce(u64::saturating_add);
+                let tx = all().filter_map(|c| c.tx_bps).reduce(u64::saturating_add);
+                let old = s.at - all().map(|c| c.since).min().unwrap_or(s.at);
+                let app = if c.app.is_empty() { "-" } else { &c.app };
                 let r = t.add(
                     vec![
-                        c.app.clone(),
+                        app.into(),
+                        counted(&c.local, group.len()),
+                        format!("{} {}", c.protocol, c.state.to_lowercase()),
                         c.pid.map(|pid| pid.to_string()).unwrap_or_else(dash),
-                        c.protocol.clone(),
-                        c.local.clone(),
-                        c.state.clone(),
-                        rate(c.tx_bps),
-                        rate(c.rx_bps),
-                        c.remote.clone(),
-                        age(s.at - c.since),
+                        age(old),
+                        rate(rx),
+                        rate(tx),
                     ],
-                    Blue,
+                    Normal,
                 );
-                r.subject = Subject::Connection(index);
+                r.subject = Subject::Connection(group[0]);
+                let (pid, old) = (c.pid.map(u64::from), old.try_into().ok());
+                sort(r, &[None, None, None, pid, old, rx, tx]);
             }
         }
-        "Interfaces" | "Packets" => {
-            if kind == "Interfaces" {
-                t.columns(&[
-                    ("Interface", 18),
-                    ("Rx", 12),
-                    ("Tx", 12),
-                    ("Received", 12),
-                    ("Sent", 12),
-                    ("Drops", 10),
-                    ("Errors", 10),
-                ]);
-            } else {
-                t.columns(&[
-                    ("Interface", 18),
-                    ("Rx packets", 16),
-                    ("Tx packets", 16),
-                    ("Drops", 12),
-                    ("Errors", 12),
-                ]);
-            }
+        "Interfaces" => {
+            t.columns(&[
+                ("Interface", 18),
+                ("Received", 12),
+                ("Sent", 12),
+                ("Drops", 10),
+                ("Errors", 10),
+                ("Rx", 9),
+                ("Tx", 7),
+            ]);
             for i in &s.interfaces {
-                let mut cells = vec![i.name.clone()];
-                if kind == "Interfaces" {
-                    cells.extend([rate(i.rx_bps), rate(i.tx_bps), bytes(i.rx), bytes(i.tx)]);
-                } else {
-                    cells.extend([i.rx_packets.to_string(), i.tx_packets.to_string()]);
-                }
+                let mut cells = vec![i.name.clone(), bytes(i.rx), bytes(i.tx)];
                 cells.extend([i.drops.to_string(), i.errors.to_string()]);
-                t.add(cells, Blue);
+                cells.extend([rate(i.rx_bps), rate(i.tx_bps)]);
+                let totals = [i.rx, i.tx, i.drops, i.errors].map(Some);
+                let mut values = vec![None];
+                values.extend(totals);
+                values.extend([i.rx_bps, i.tx_bps]);
+                sort(t.add(cells, Normal), &values);
+            }
+        }
+        "Packets" => {
+            t.columns(&[
+                ("Interface", 18),
+                ("Rx packets", 16),
+                ("Tx packets", 16),
+                ("Drops", 12),
+                ("Errors", 12),
+            ]);
+            for i in &s.interfaces {
+                let counts = [i.rx_packets, i.tx_packets, i.drops, i.errors];
+                let mut cells = vec![i.name.clone()];
+                cells.extend(counts.map(|n| n.to_string()));
+                let mut values = vec![None];
+                values.extend(counts.map(Some));
+                sort(t.add(cells, Normal), &values);
             }
         }
         "Hosts" => {
-            t.columns(&[("Host", 35), ("Sockets", 10), ("Apps", 28)]);
+            t.columns(&[("Host", 35), ("Apps", 28), ("Sockets", 10)]);
             let mut hosts = BTreeMap::<String, (usize, std::collections::BTreeSet<&str>)>::new();
             for c in &s.connections {
                 if matches!(c.state.as_str(), "LISTEN" | "UNCONN") {
@@ -514,21 +523,16 @@ fn network(t: &mut Table, s: &Snapshot, kind: &str) {
                 apps.insert(&c.app);
             }
             for (host, (n, apps)) in hosts {
-                t.add(
-                    vec![
-                        host,
-                        n.to_string(),
-                        apps.into_iter().collect::<Vec<_>>().join(", "),
-                    ],
-                    Blue,
-                );
+                let apps: Vec<_> = apps.into_iter().filter(|a| !a.is_empty()).collect();
+                let r = t.add(vec![host, apps.join(", "), n.to_string()], Normal);
+                sort(r, &[None, None, Some(n as u64)]);
             }
         }
         _ => {
             t.columns(&[("Diagnostic", 32), ("Value", 42)]);
             for m in &s.system {
-                if m.name.starts_with("Network") {
-                    t.metric(&m.name, m.value.clone());
+                if let Some(name) = m.name.strip_prefix("Network · ") {
+                    t.add(vec![name.into(), m.value.clone()], Normal);
                 }
             }
             for c in &s.sources {
@@ -536,63 +540,15 @@ fn network(t: &mut Table, s: &Snapshot, kind: &str) {
                     c.name.as_str(),
                     "Network" | "Interfaces" | "Sockets" | "TCP rates" | "Packet counters"
                 ) {
-                    t.metric(&c.name, format!("{} · {}", c.state, c.detail));
+                    t.add(
+                        vec![c.name.clone(), format!("{} · {}", c.state, c.detail)],
+                        Normal,
+                    );
                 }
             }
         }
     }
 }
-fn hardware(t: &mut Table, h: &Hardware) {
-    t.columns(&[("Resource", 25), ("Reading", 36)]);
-    t.metric(
-        "Total CPU",
-        format!(
-            "{} · {} cores · {}",
-            pct(h.cpu),
-            h.cores.len(),
-            h.mhz.map_or_else(dash, |v| format!("{v} MHz"))
-        ),
-    );
-    t.metric(
-        "Load · 1 / 5 / 15 min",
-        h.load
-            .iter()
-            .map(|x| format!("{x:.2}"))
-            .collect::<Vec<_>>()
-            .join("  /  "),
-    );
-    t.metric(
-        "Memory",
-        format!(
-            "{} / {} · cached {}",
-            bytes(h.ram_used),
-            bytes(h.ram_total),
-            size(h.cached)
-        ),
-    );
-    t.metric(
-        "Swap",
-        format!("{} / {}", bytes(h.swap_used), bytes(h.swap_total)),
-    );
-    t.metric("GPU", pct(h.gpu));
-    t.metric(
-        "VRAM",
-        format!("{} / {}", size(h.vram_used), size(h.vram_total)),
-    );
-    t.metric(
-        "Root filesystem",
-        format!("{} / {}", size(h.disk_used), size(h.disk_total)),
-    );
-    t.metric(
-        "Disk I/O",
-        format!("{} read · {} written", rate(h.read_bps), rate(h.write_bps)),
-    );
-    t.metric("Uptime", age(h.uptime as i64));
-    for m in &h.sensors {
-        t.metric(&m.name, m.value.clone());
-    }
-}
-
 impl App {
     pub(super) fn table(&self) -> Table {
         let mut t = Table {
@@ -606,9 +562,10 @@ impl App {
         match (self.page, tab) {
             (_, 0) if self.page < HISTORY => (), // a live view draws itself
             (OVERVIEW, _) => process_table(&mut t, s, kind, self.sort, self.reverse),
-            (NETWORK, _) => network(&mut t, s, kind),
-            (SYSTEM, 1) => hardware(&mut t, &s.hardware),
-            (SYSTEM, _) => t.metric_rows(&s.system),
+            (NETWORK, _) => {
+                network(&mut t, s, kind, self.sort);
+                t.order(kind, self.sort, self.reverse);
+            }
             (HISTORY, 0) => t.events(e, "", &[]),
             (HISTORY, 1) => t.events(e, "detection", &self.dismissed),
             (HISTORY, _) => t.events(e, &kind.to_lowercase(), &[]),

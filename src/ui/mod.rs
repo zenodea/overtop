@@ -189,7 +189,7 @@ impl App {
     }
     fn change(&mut self, page: usize, tab: usize) {
         if (self.page, self.tab) != (page, tab) {
-            self.sort = 2;
+            self.sort = columns::first(tabs(page)[tab]);
             self.reverse = false;
             self.index = 0;
             self.filter_column = None;
@@ -508,7 +508,7 @@ impl App {
                 if y != 3 {
                     return None;
                 }
-                table::column_at(&self.table(), self.width, x)
+                table::column_at(&self.table(), self.view.main(self.width), x)
             }
             _ => None,
         }
@@ -692,8 +692,12 @@ impl App {
                 self.set_query(String::new());
             }
             Left | Right if self.mode != Mode::Live => self.step(key == Right)?,
+            Left | Char('h') if self.page < 2 && (self.dialog.is_some() || !self.live()) => {
+                self.dialog = None;
+            }
             Left | Char('h') => self.across(-1, false),
-            Right | Char('l') if self.live() && self.page < 2 => self.enter()?,
+            Right | Char('l') if self.page < 2 && self.live() => self.enter()?,
+            Right | Char('l') if self.page < 2 => self.inspect()?,
             Right | Char('l') => self.across(1, false),
             Up | Char('k') | ScrollUp => self.down(-1),
             Down | Char('j') | ScrollDown => self.down(1),
@@ -720,7 +724,7 @@ impl App {
         self.view.open[self.page] = false;
     }
     fn across(&mut self, by: isize, section: bool) {
-        if section || !self.live() {
+        if section || self.page >= HISTORY {
             let n = tabs(self.page).len() as isize;
             self.change(self.page, (self.tab as isize + by).rem_euclid(n) as usize);
         } else if self.page < 2 {
@@ -852,7 +856,7 @@ pub fn run() -> Result<(), String> {
                 // table at rest has nothing that flows.
                 wait = match state.page {
                     _ if state.view.moving.get() => 16,
-                    _ if !state.live() => 100,
+                    _ if !state.live() && state.view.main(w) == w => 100,
                     _ => 33,
                 };
                 (scene, state.update.cfg.color)

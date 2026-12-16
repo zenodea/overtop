@@ -92,7 +92,7 @@ impl Dialog {
 
     /// Docked below the page. Wide windows read it in two columns.
     pub(in crate::ui) fn draw(&mut self, v: &View, c: &mut Canvas, y: usize, h: usize) {
-        let (p, w) = (palette(), c.w);
+        let (p, w) = (palette(), v.main(c.w));
         let (columns, n) = columns(w);
         let badge = clip(&self.badge, w / 3);
         let note = format!("{badge}   {}", self.time);
@@ -138,7 +138,7 @@ impl Dialog {
 }
 
 fn columns(w: usize) -> (usize, usize) {
-    if w >= 120 {
+    if w >= 100 {
         (2, (w - 7) / 2)
     } else {
         (1, w - 4)

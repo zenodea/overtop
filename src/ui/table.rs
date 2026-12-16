@@ -6,7 +6,7 @@ pub(super) fn column_style(label: &str, value: &str, fallback: Style) -> Style {
     }
     match label {
         "PID" | "Time" | "Age" | "User" | "Nice" => Dim,
-        "Rx" | "Rx packets" | "Received" => Blue,
+        "Rx" | "Rx packets" | "Received" | "Address" | "Host" => Blue,
         "Tx" | "Tx packets" | "Sent" => Purple,
         "CPU" | "GPU" => match value.trim_end_matches('%').parse::<f64>() {
             Ok(n) if n >= 90. => Bad,
@@ -21,8 +21,7 @@ pub(super) fn column_style(label: &str, value: &str, fallback: Style) -> Style {
         },
         "State" => match value {
             "ESTABLISHED" | "R" => Good,
-            "LISTEN" | "UNCONN" => Blue,
-            "Z" | "D" | "CLOSE_WAIT" => Warn,
+            "Z" | "D" => Warn,
             _ => Dim,
         },
         "Devices" => Accent,
@@ -66,19 +65,20 @@ fn layout(t: &Table, w: usize) -> Vec<std::ops::Range<usize>> {
         for (n, &label) in cols.iter_mut().zip(&t.headings) {
             let min = match label {
                 "Process" => 15,
-                "CPU" => 8,
-                "GPU" | "Threads" | "Drops" | "Errors" => 7,
+                "PID" => 8,
+                "CPU" | "Tx" => 7,
+                "GPU" => 5,
+                "Threads" | "Drops" | "Errors" => 9,
                 "User" => 6,
-                "Memory" | "State" if *n <= 9 => 6,
-                "Devices" | "Tx" | "Rx" | "Read" | "Write" => 9,
-                "App" if *n > 20 => 15,
+                "State" if *n <= 9 => 6,
+                "Memory" => 7,
+                "Rx" => 8,
+                "Devices" | "Read" | "Write" => 9,
+                "App" if *n >= 20 => 15,
                 "App" | "Source" | "Received" | "Sent" => 10,
-                "Resource" if *n == 16 => 13,
-                "Observed" | "State" => 12,
-                "Permission" => 11,
-                "Age" | "Duration" => 8,
-                "Type" => 5,
-                "Remote" | "Address" => 21,
+                "State" => 12,
+                "Age" => 8,
+                "Address" => 21,
                 "Event" => 26,
                 _ => continue,
             };
@@ -88,7 +88,11 @@ fn layout(t: &Table, w: usize) -> Vec<std::ops::Range<usize>> {
         }
     }
     if total < available && !cols.is_empty() {
-        let flex = if let Some(i) = t.headings.iter().position(|&label| label == "Event") {
+        let flex = if let Some(i) = t
+            .headings
+            .iter()
+            .position(|&label| matches!(label, "Event" | "Address"))
+        {
             i
         } else if cols.len() < 4 {
             cols.len() - 1
@@ -107,29 +111,39 @@ fn layout(t: &Table, w: usize) -> Vec<std::ops::Range<usize>> {
         visible.push(x..end);
         x = end;
     }
+    // Download and upload read as one column, but each half sorts on its own.
+    if let Some(i) = pair(t).filter(|i| i + 1 < visible.len()) {
+        let end = visible[i + 1].end;
+        let end = end - if i + 2 < visible.len() { 3 } else { 0 };
+        visible[i].end = end - 3;
+        visible[i + 1] = end - 3..end;
+    }
     visible
 }
 
-fn header_keys(t: &Table) -> &'static [char] {
-    match (t.sort, t.headings.get(2)) {
-        (None, _) => &[],
-        (_, Some(&"Read")) => columns::keys("I/O"),
-        _ => columns::keys("Processes"),
-    }
+/// Where "Rx" stands right before "Tx".
+fn pair(t: &Table) -> Option<usize> {
+    t.headings.windows(2).position(|w| w == ["Rx", "Tx"])
 }
 
 pub(super) fn column_at(t: &Table, w: usize, x: usize) -> Option<usize> {
     layout(t, w)
         .iter()
-        .take(header_keys(t).len())
+        .take(t.keys.len())
         .position(|range| range.contains(&x))
+}
+
+/// Measured as nothing, or not measured at all.
+fn quiet(text: &str) -> bool {
+    matches!(text, "" | "—" | "-" | "0" | "0B" | "0B/s" | "0.0%")
 }
 
 impl App {
     /// Laid out like the live tables: sections above, lit letters in the heading, and the same
     /// cursor with its trail.
     pub(super) fn draw_table(&self, c: &mut Canvas, t: &Table) {
-        let (w, h, p, v) = (c.w, c.h, palette(), &self.view);
+        let (h, p, v) = (c.h, palette(), &self.view);
+        let w = v.main(c.w);
         let (count, room) = (t.rows.len(), h.saturating_sub(6));
         let sel = self.index.min(count.saturating_sub(1));
         let note = match count {
@@ -139,26 +153,39 @@ impl App {
         v.sections(c, w, &note);
 
         let columns = layout(t, w);
-        let keys = header_keys(t);
+        // The last column runs up to the edge, the others keep a gap.
+        let room_in = |i: usize| match columns[i].len() {
+            _ if i + 1 == t.headings.len() => w - columns[i].start,
+            n => n.saturating_sub(1),
+        };
+        let rates = pair(t).filter(|i| i + 1 < columns.len());
+        let rates_end = rates.map_or(0, |i| columns[i + 1].end);
         for (i, (&label, range)) in t.headings.iter().zip(&columns).enumerate() {
-            let n = range.len() - 1;
-            let pad = if numeric(label) {
-                n.saturating_sub(width(label))
-            } else {
-                0
-            };
-            let x = range.start + pad;
-            let sorted = t.sort.filter(|s| s.0 == i);
-            let plain = if keys.is_empty() { p.muted } else { p.text };
+            let sorted = t.sort.filter(|s| s.0 == i).map(|s| s.1);
+            let (mut x, mut n, mut text) = (range.start, room_in(i), label.to_string());
+            if Some(i) == rates {
+                (x, n, text) = (rates_end - 7, 3, "Rx↓".into());
+                c.put(rates_end - 4, 3, "/", p.muted);
+            } else if i > 0 && Some(i - 1) == rates {
+                (x, n, text) = (rates_end - 3, 3, "Tx↑".into());
+            } else if numeric(label) {
+                let pad = n.saturating_sub(width(label));
+                (x, n) = (x + pad, n - pad);
+            }
+            let plain = if t.keys.is_empty() { p.muted } else { p.text };
             let tone = if sorted.is_some() { p.accent } else { plain };
-            let end = c.fit(x, 3, n - pad, label, tone, true);
-            let key = keys.get(i).and_then(|k| label.find(*k));
-            if let Some(j) = key.filter(|j| x + j + 1 < end || width(label) <= n) {
+            let end = c.fit(x, 3, n, &text, tone, true);
+            let key = t.keys.get(i).and_then(|k| label.find(*k));
+            if let Some(j) = key.filter(|j| x + j + 1 < end || width(&text) <= n) {
                 c.bold(x + j, 3, &label[j..j + 1], p.accent);
             }
-            if let Some((_, desc)) = sorted {
-                let at = if pad > 0 { x - 1 } else { end };
-                c.bold(at, 3, if desc { "▾" } else { "▴" }, p.accent);
+            if let Some(turned) = sorted {
+                let at = if numeric(label) && text != "Tx↑" {
+                    x - 1
+                } else {
+                    end
+                };
+                c.bold(at, 3, if turned { "▴" } else { "▾" }, p.accent);
             }
         }
         let start = v.scroll(count, sel, room);
@@ -172,27 +199,78 @@ impl App {
                 c.fill(0, y, w, p.select);
                 c.put(0, y, "▌", p.accent);
             }
+            // Whatever does nothing right now steps back, as in the list of apps.
+            let busy = |(label, text): (&&str, &String)| {
+                matches!(*label, "CPU" | "Read" | "Write" | "Rx" | "Tx") && !quiet(text)
+            };
+            let idle = r.pid.is_some() && !on && !t.headings.iter().zip(&r.cells).any(busy);
             for (i, (&label, range)) in t.headings.iter().zip(&columns).enumerate() {
                 let Some(text) = r.cells.get(i) else { break };
-                // An idle device has one note that spans the remaining columns.
-                let n = if i + 1 == r.cells.len() {
-                    w - range.start
-                } else {
-                    range.len() - 1
+                let (x, n) = (range.start, room_in(i));
+                if Some(i) == rates {
+                    let speed = |i: usize| r.cells[i].trim_end_matches("/s").to_string();
+                    let (down, up) = (speed(i), speed(i + 1));
+                    if quiet(&down) && quiet(&up) {
+                        c.right(rates_end, y, "-/-", p.faint);
+                        continue;
+                    }
+                    let shown = |s: String| if s == "—" { "-".into() } else { s };
+                    let (down, up) = (shown(down), shown(up));
+                    let x = c.put(rates_end - down.len() - up.len() - 1, y, &down, p.rx);
+                    let x = c.put(x, y, "/", p.muted);
+                    c.put(x, y, &up, p.tx);
+                    continue;
+                }
+                if i > 0 && Some(i - 1) == rates {
+                    continue;
+                }
+                let fallback = if i == 0 { r.style } else { Normal };
+                let style = column_style(label, text, fallback);
+                let name = matches!(label, "Process" | "App" | "Interface");
+                if name && style != Dim {
+                    let body = text.trim_start_matches([' ', '└']);
+                    let lead = &text[..text.len() - body.len()];
+                    let end = c.fit(x, y, n, lead, p.faint, false);
+                    let tone = mix(p.app(body), p.muted, if idle { 0.6 } else { 0. });
+                    c.fit(end, y, (x + n).saturating_sub(end), body, tone, on);
+                    continue;
+                }
+                if label == "State"
+                    && let Some((kind, state)) = text.split_once(' ')
+                {
+                    let end = c.put(x, y, kind, p.muted) + 1;
+                    let tone = if state == "listen" { p.rx } else { p.muted };
+                    c.fit(end, y, (x + n).saturating_sub(end), state, tone, false);
+                    continue;
+                }
+                let still = t.keys.len() > 2 && numeric(label) && quiet(text);
+                let shown = match label {
+                    _ if still && matches!(label, "Drops" | "Errors" | "Nice") => text,
+                    _ if still => "-",
+                    "CPU" | "GPU" => text.trim_end_matches('%'),
+                    _ => text.trim_end_matches("/s"),
+                };
+                let tone = match label {
+                    "CPU" => {
+                        let load = text.trim_end_matches('%').parse::<f64>();
+                        let load = load.ok().filter(|v| v.is_finite()).unwrap_or(0.);
+                        let heat = p.heat(load / 100.);
+                        if n >= 14 {
+                            let key = format!("pid {}", r.pid.unwrap_or(0));
+                            v.bar(c, (x, y, n - 7), &key, load / 100., heat);
+                        }
+                        if load < 1. { p.muted } else { heat }
+                    }
+                    "Memory" if !text.ends_with(['G', 'T']) => p.muted,
+                    _ if still => p.faint,
+                    _ => p.tone(style),
                 };
                 let pad = if numeric(label) {
-                    n.saturating_sub(width(text))
+                    n.saturating_sub(width(shown))
                 } else {
                     0
                 };
-                let fallback = if i == 0 { r.style } else { Normal };
-                let style = column_style(label, text, fallback);
-                let tone = if matches!(label, "Process" | "App") && style != Dim {
-                    p.app(text.trim_start_matches([' ', '└']))
-                } else {
-                    p.tone(style)
-                };
-                c.fit(range.start + pad, y, n - pad, text, tone, on && i == 0);
+                c.fit(x + pad, y, n - pad, shown, tone, on && i == 0);
             }
         }
         if count == 0 {
@@ -248,30 +326,33 @@ mod tests {
         app.change(NETWORK, 1);
         let plain = draw(&app, &app.table(), 80);
         assert!(plain.contains("Tx") && plain.contains("Rx"));
-        assert_eq!(column_at(&app.table(), 80, 4), None);
+        assert_eq!(column_at(&app.table(), 80, 4), Some(0));
     }
 
     #[test]
     fn header_letters_and_clicks_target_the_same_sortable_columns() {
         let mut app = app();
-        for tab in 1..=3 {
-            app.change(OVERVIEW, tab);
+        for (page, tab) in (1..=3)
+            .map(|i| (OVERVIEW, i))
+            .chain((1..=5).map(|i| (NETWORK, i)))
+        {
+            app.change(page, tab);
             let t = app.table();
-            let plain = draw(&app, &t, 120);
+            let plain = draw(&app, &t, 109);
             let header = plain.lines().nth(3).unwrap();
             for (i, label) in t.headings.iter().enumerate() {
                 let x = width(header.split_once(label).unwrap().0);
-                let expected = (tab != 2).then_some(i);
-                assert_eq!(column_at(&t, 120, x), expected);
+                let expected = Some(i);
+                assert_eq!(column_at(&t, 109, x), expected);
                 if let Some(i) = expected {
-                    let key = header_keys(&t)[i];
+                    let key = t.keys[i];
                     assert!(label.contains(key));
-                    assert!(!"HLGjkhlgztcqfid/?:!".contains(key));
-                    assert_eq!(columns::shortcut(tabs(OVERVIEW)[tab], key), Some(i));
+                    assert!(!"HLGJKjkhlgztcqfids/?:!,".contains(key));
+                    assert_eq!(columns::shortcut(tabs(page)[tab], key), Some(i));
                 }
             }
-            assert_eq!(column_at(&t, 120, 1), None);
-            assert_eq!(column_at(&t, 120, 120), None);
+            assert_eq!(column_at(&t, 109, 1), None);
+            assert_eq!(column_at(&t, 109, 109), None);
         }
     }
 
@@ -308,7 +389,7 @@ mod tests {
         let mut lines = plain.lines().skip(3);
         let header = lines.next().unwrap();
         let row = lines.next().unwrap();
-        for (label, value) in [("PID", "1234567"), ("CPU", "5.2%"), ("State", "R")] {
+        for (label, value) in [("PID", "1234567"), ("CPU", "5.2"), ("State", "R")] {
             let x = |s: &str, text: &str| width(s.split_once(text).unwrap().0);
             let offset = if label == "State" {
                 0
@@ -320,7 +401,7 @@ mod tests {
         assert!(row.contains('▌'));
         let arrow = width(header.split_once("▾CPU").unwrap().0);
         assert_eq!(column_at(&t, 80, arrow), Some(2));
-        t.sort = Some((2, false));
+        t.sort = Some((2, true));
         assert!(draw(&app, &t, 80).contains("▴CPU"));
     }
 }
