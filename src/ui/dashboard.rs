@@ -29,12 +29,8 @@ fn start(sel: usize, count: usize, height: usize) -> usize {
 
 fn history(a: &App, metric: impl Fn(&Hardware) -> Option<f64>) -> Vec<Option<f64>> {
     let mut values: Vec<_> = a
-        .archive
-        .iter()
-        .chain(&a.frames)
-        .rev()
-        .filter(|s| s.at <= a.update.snapshot.at)
-        .take(90)
+        .history()
+        .take(motion::WINDOW + 1)
         .map(|s| metric(&s.hardware))
         .collect();
     values.reverse();
@@ -186,7 +182,17 @@ fn cores(
             }
         }
         if detail > 0 {
-            let title = format!("{}  /  recent usage · 0–100%", t.rows[sel].cells[0]);
+            let id = core(sel);
+            let peak = a
+                .history()
+                .take(motion::WINDOW)
+                .filter_map(|s| s.hardware.cores.get(id).copied())
+                .reduce(f64::max);
+            let title = format!(
+                "{}  /  recent usage · peak {}",
+                t.rows[sel].cells[0],
+                pct(peak)
+            );
             frame(c, 0, bottom - detail, w, detail, &title);
         }
         if a.query.is_empty() {
@@ -203,7 +209,7 @@ fn cores(
                 c,
                 (2, bottom - detail + 1, w - 4, detail - 2),
                 &history(a, metric),
-                Some(100.),
+                None,
                 tone,
                 progress,
             );
@@ -272,12 +278,24 @@ fn grid(
     for group in readings.chunk_by(|l, r| l.0 == r.0) {
         let title = group[0].0;
         bands.push((title, index, &group[..0], 0));
+        // Size lanes from the labels and their units, not a changing number of digits.
         let needed = group
             .iter()
-            .map(|(_, label, value)| width(label) + width(value) + 6)
+            .map(|(_, label, _)| {
+                let reserve = if label.contains("min/med/max") {
+                    34
+                } else if offset > 0 {
+                    8
+                } else {
+                    13
+                };
+                width(label) + reserve + 6
+            })
             .max()
             .unwrap();
-        let cols = ((w - 2) / needed.max(if offset > 0 { 37 } else { 48 })).max(1);
+        let cols = ((w - 2) / needed.max(if offset > 0 { 37 } else { 48 }))
+            .max(1)
+            .min(group.len());
         for rows in group.chunks(cols) {
             if (index..index + rows.len()).contains(&sel) {
                 cursor = bands.len();
@@ -308,8 +326,10 @@ fn grid(
             let i = index + k;
             readout(c, (x + 1, y, n), label, value, i == sel, tone);
             let trend = n / 3;
+            let value_space = 10;
             if (a.tab == 2 || label.ends_with("packets/s") || label.ends_with("B/pkt"))
-                && width(label) + width(value) + trend + 8 <= n
+                && width(value) <= value_space
+                && width(label) + value_space + trend + 8 <= n
             {
                 let metric = |s: &Snapshot| {
                     let source = if a.page == 5 {
@@ -332,7 +352,7 @@ fn grid(
                 };
                 let spark = chart(a, trend, metric, None);
                 c.put(
-                    x + n - width(value) - trend - 2,
+                    x + n - value_space - trend - 2,
                     y,
                     &spark,
                     if i == sel { Selected } else { tone },
@@ -341,6 +361,26 @@ fn grid(
             if k > 0 {
                 c.put(x + 1, y, "│", Dim);
             }
+        }
+    }
+    // Without detailed counters the inventory can be just a few items. Use the
+    // spare rows for source coverage rather than stretching those items apart.
+    let y = top + bands.len() + 2;
+    if a.page == 5 && a.query.is_empty() && y + 3 < bottom && !a.update.snapshot.sources.is_empty()
+    {
+        c.put(2, y, &"─".repeat(w - 4), Dim);
+        c.put(3, y, " Coverage  /  c for details ", Bold);
+        for (i, src) in a
+            .update
+            .snapshot
+            .sources
+            .iter()
+            .take(bottom - y - 2)
+            .enumerate()
+        {
+            line(c, 4, y + 1 + i, 20, &src.name, Normal);
+            line(c, 25, y + 1 + i, 12, &src.state, color(&src.state));
+            line(c, 38, y + 1 + i, w - 41, &src.detail, Dim);
         }
     }
 }

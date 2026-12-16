@@ -86,7 +86,7 @@ impl Dialog {
 
     pub(in crate::ui) fn highlight(&self, c: &mut Canvas, t: f64) {
         let (x, y, height) = self.rail;
-        let amount = 1. - (1. - t).powi(3);
+        let amount = t * t * (3. - 2. * t);
         for i in 0..(amount * height as f64).ceil() as usize {
             c.put(x, y + i, "┃", Accent);
         }

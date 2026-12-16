@@ -30,20 +30,24 @@ History starts when the recorder starts. It cannot reconstruct activity while st
 | `2` | Processes, applications grouped by executable or name, process tree, I/O |
 | `3` | Privacy resources, observed sessions, coverage; inspect a resource for recent users and approximate active time |
 | `4` | Connections, interface bandwidth, destinations, listeners, packets, diagnostics, history |
-| `5` | CPU cores, RAM, swap, GPU, disk, available sensors |
-| `6` | System inventory counts, changes, opted-in log events, coverage |
+| `5` | CPU, RAM, GPU and disk panels; individual core meters and history; available sensors |
+| `6` | Grouped inventory and network diagnostics, changes, opted-in log events, coverage |
 | `7` | Recent history by category, including process lifetimes and monitoring gaps |
 | `8` | Findings with evidence and severity; `d` dismisses for this UI session only |
 | `9` | Settings: `Enter` toggles or edits a value; Tab to storage and coverage |
 
 - `Tab` / `Shift-Tab` or `←` / `→` change sections. `↑` / `↓`, `j` / `k`, Page Up/Down, Home/End and mouse wheel navigate rows. `Enter` inspects. `Esc` closes the inspector or clears a filter. `?` shows help, `c` shows monitoring coverage, `q` quits the UI.
-- `/` filters the **current window** of results. `s` cycles process sorts. A process inspector shows recent CPU/GPU/RAM graphs, parent, executable, device use and network activity; it queries bounded live file/thread metadata only when requested. Group RAM totals may count shared pages more than once.
-- `Space` freezes the display, not collection. `t` jumps to a duration ago (`5m`, `2h`, `1d`) or Unix seconds. On an event its time is prefilled. The UI shows the actual nearest sample **at or before** that time. In history, `←` / `→` step samples and `L` returns to live. Graphs represent samples, not evenly spaced time when history has been thinned. The UI holds up to 90 recent frames and a bounded event list; use [CLI queries](docs/cli.md) for earlier or more precise searches.
+- `/` filters the **current window** of results. In Overview, Processes, Apps and I/O, press a highlighted header letter (lowercase) or click the header to sort; repeat to reverse. `s` cycles columns. For a column-only text filter, press `f` first, then the letter or header. For example, `f` `i` filters PID on Processes. The process tree keeps its parent/child order.
+- A process inspector shows recent CPU/GPU/RAM graphs, parent, executable, device use and network activity; it queries bounded live file/thread metadata only when requested. Group RAM totals may count shared pages more than once.
+- `Space` freezes the display, not collection. `t` opens the timeline. Move by observation with `←` / `→` or the wheel, click the time bar, jump about 10% with Page Up/Down, or use Home/End. `Enter` inspects that sample, `Esc` cancels, `L` returns to live. On an event the cursor starts at the latest available sample at or before it, or warns if it predates the oldest sample. The timeline range stays fixed until reopened. `T` still accepts a duration ago (`5m`, `2h`, `1d`) or Unix seconds. After entering history, `←` / `→` step between actual samples.
+- The timeline uses elapsed time; graphs show successive samples, which may be unevenly spaced. Overview waves scale to recent peaks except RAM (0–100%). Horizontal utilization meters always use 0–100%. Only graphics ease between readings; the numbers show the current sample. The UI holds up to 90 recent frames and a bounded event list; use [CLI queries](docs/cli.md) for earlier or more precise searches.
 - `!` on a single live process opens manual actions. Type `pause`, `resume`, `terminate`, `kill`, `nice+`, `nice-` or Linux `affinity:0,2-4`, then retype the PID. Terminating a process can lose work. Process identity and ownership are rechecked; stale, historical, grouped and protected targets are rejected. Linux scheduling changes affect the main thread. Successful actions are logged when history is on. No automatic killing, permission revocation, network blocking or privileged helper.
 
 ## Interpreting observations
 
 `—` means unobserved, not zero. `open` is a device handle or a running device without a confirmed reader. `streaming` is an observed active input route, which may be muted or virtual. A reported label isn't a verified PID. Permission is shown separately, usually `unknown`; Overtop does not infer grants from usage or read private permission databases. **None seen · partial** means nothing was observed through the available sources, not a guarantee that the resource is idle.
+
+On Linux, `Input ×10` can be one compositor such as Hyprland holding ten different input-device paths open. Inspect the row in **Privacy → Resources** to see the paths and individual observation times. The Sessions and History views retain the separate events.
 
 | Area | Linux | macOS backend (not yet tested on hardware) |
 | --- | --- | --- |

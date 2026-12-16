@@ -18,13 +18,14 @@ pub enum Style {
     Bad,
     Blue,
     Purple,
+    Ink(u8),
     Bold,
     Selected,
 }
 
 impl Style {
-    fn ansi(self, color: bool) -> &'static str {
-        match self {
+    fn ansi(self, out: &mut String, color: bool) {
+        out.push_str(match self {
             Self::Normal => "\x1b[0m",
             Self::Bold => "\x1b[0;1m",
             Self::Selected if !color => "\x1b[0;7m",
@@ -38,8 +39,12 @@ impl Style {
             Self::Bad => "\x1b[0;38;5;210m",
             Self::Blue => "\x1b[0;38;5;111m",
             Self::Purple => "\x1b[0;38;5;141m",
+            Self::Ink(n) => {
+                let _ = write!(out, "\x1b[0;38;5;{n}m");
+                return;
+            }
             Self::Selected => "\x1b[0;1;38;5;231;48;5;23m",
-        }
+        });
     }
 }
 
@@ -255,14 +260,14 @@ impl Canvas {
             }
             if style != cell.style {
                 style = cell.style;
-                out.push_str(style.ansi(color));
+                style.ansi(&mut out, color);
             }
             out.push_str(glyph);
             let wide = self.cells.get(i + 1).is_some_and(|c| c.len == 0);
             cursor = Some(i + if wide { 2 } else { 1 });
         }
         if style != Style::Normal {
-            out.push_str(Style::Normal.ansi(color));
+            Style::Normal.ansi(&mut out, color);
         }
         out
     }

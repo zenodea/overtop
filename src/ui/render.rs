@@ -41,15 +41,7 @@ pub(super) fn chart(
     metric: impl Fn(&Snapshot) -> Option<f64>,
     max: Option<f64>,
 ) -> String {
-    let mut values: Vec<_> = a
-        .archive
-        .iter()
-        .chain(a.frames.iter())
-        .rev()
-        .filter(|s| s.at <= a.update.snapshot.at)
-        .take(n)
-        .map(metric)
-        .collect();
+    let mut values: Vec<_> = a.history().take(n).map(metric).collect();
     values.reverse();
     spark(&values, n, max)
 }
@@ -57,6 +49,7 @@ pub(super) fn chart(
 impl App {
     pub(super) fn render(&mut self, w: usize, h: usize) -> Canvas {
         let mut c = Canvas::new(w, h);
+        self.table_header = None;
         if w < 52 || h < 13 {
             line(
                 &mut c,
@@ -74,23 +67,30 @@ impl App {
         } else {
             self.section(&mut c, w)
         };
+        let table = self.table();
         let title = match self.page {
-            0 | 1 if self.tab != 2 => format!(
-                "{}  /  {} {}",
-                if self.page == 0 {
-                    "PROCESSES"
-                } else {
-                    tabs(1)[self.tab]
-                },
-                SORTS[self.sort],
-                if self.sort >= 4 { "↑" } else { "↓" }
-            ),
+            0 | 1 if self.tab != 2 => {
+                self.table_header = Some((w, top + 1));
+                let (col, desc) = table.sort.unwrap();
+                format!(
+                    "{}  /  {} {}",
+                    tabs(1)[self.tab].to_uppercase(),
+                    table.headings[col],
+                    if desc { "↓" } else { "↑" }
+                )
+            }
             6 => "EVENTS  /  recent window · UTC".into(),
             7 => "FINDINGS  /  Enter for evidence".into(),
             _ => tabs(self.page)[self.tab].to_uppercase(),
         };
-        table::draw_table(&mut c, &self.table(), w, top, h - 2, self.index, &title);
-        if let Some(dialog) = &mut self.dialog {
+        if self.page == 4 || (self.page == 5 && self.tab == 0) {
+            dashboard::draw(self, &mut c, &table, w, top, h - 2);
+        } else {
+            table::draw_table(&mut c, &table, w, top, h - 2, self.index, &title);
+        }
+        if let Some(timeline) = &mut self.timeline {
+            timeline.draw(&mut c, w, h);
+        } else if let Some(dialog) = &mut self.dialog {
             dialog.draw(&mut c, w, h);
             if !self.error.is_empty() {
                 line(&mut c, 1, h - 2, w - 2, &self.error, Bad);
@@ -98,16 +98,23 @@ impl App {
             shortcuts(&mut c, w, h, &[("↑↓", "Scroll"), ("Esc", "Close")]);
         } else if let Some(prompt) = &self.prompt {
             line(&mut c, 1, h - 2, w - 2, &prompt.label(), Accent);
-            line(&mut c, 1, h - 1, w - 2, &format!("› {}▎", self.input), Bold);
+            if matches!(prompt, Prompt::Column) {
+                line(&mut c, 1, h - 1, w - 2, "Choose a column · Esc cancel", Dim);
+            } else {
+                line(&mut c, 1, h - 1, w - 2, &format!("› {}▎", self.input), Bold);
+            }
         } else {
             let status = if !self.message.is_empty() {
                 self.message.clone()
             } else if !self.query.is_empty() {
-                format!("Filter: {} · Esc clears", self.query)
+                let scope = self.filter_column.map_or("All", |i| table.headings[i]);
+                format!("Filter {scope}: {} · Esc clears", self.query)
             } else if self.mode != Mode::Live {
                 "← → Step through samples    L Return to live    Controls disabled".into()
             } else if self.page == 0 {
-                "1–9 Pages   Space Freeze   Tab Processes   c Coverage".into()
+                "1–9 Pages   Space Freeze   Tab Processes   c Coverage   ·   Click a header or press its letter to sort".into()
+            } else if table.sort.is_some() {
+                "Header letter or click to sort · repeat to reverse · f then letter to filter one column".into()
             } else {
                 format!(
                     "{}  /  {}   ·   ← → Sections   ·   c Coverage",
@@ -131,18 +138,19 @@ impl App {
                     ("Tab", "Level"),
                     ("/", "Filter"),
                 ],
-                0 | 1 => &[
+                0 | 1 if self.tab != 2 => &[
                     ("↵", "Inspect"),
-                    ("s", "Sort"),
                     ("/", "Filter"),
+                    ("f", "Column"),
+                    ("s", "Sort"),
                     ("!", "Actions"),
-                    ("t", "Time"),
+                    ("t", "Timeline"),
                 ],
                 _ => &[
                     ("↵", "Inspect"),
                     ("Tab", "Section"),
                     ("/", "Filter"),
-                    ("t", "Time"),
+                    ("t", "Timeline"),
                 ],
             };
             shortcuts(&mut c, w, h, keys);
@@ -232,28 +240,18 @@ impl App {
     }
     fn overview(&self, c: &mut Canvas, w: usize, h: usize) -> usize {
         let s = &self.update.snapshot;
-        let (stat, gap) = motion::stats(s, w);
-        let mut x = 2;
-        for (key, value, style) in stat {
-            if x + width(key) + width(&value) + 1 > w {
-                break;
-            }
-            c.put(x, 3, key, Dim);
-            x += width(key) + 1;
-            c.put(x, 3, &value, style);
-            x += width(&value) + gap;
-        }
+        motion::overview(self, c, w, h, 1.);
         if h < 19 {
             return 5;
         }
-        let left = if w >= 78 { (w * 48 / 100).max(38) } else { w };
-        let rows = (h - 14).min(7);
+        let (left, height) = motion::panels(w, h);
+        let rows = (height - 2).min(RESOURCES.len());
         frame(c, 0, 4, left, rows + 2, "PRIVACY  /  observed access");
         for (i, name) in RESOURCES.iter().take(rows).enumerate() {
-            let mut active = s.access.iter().filter(|a| a.resource == *name);
-            let a = active.next();
-            let (desc, style) = if let Some(a) = a {
-                let others = active.count();
+            let groups = access_groups(s, name);
+            let (desc, style) = if let Some(group) = groups.first() {
+                let a = &s.access[group[0]];
+                let others = groups.len() - 1;
                 let suffix = if others == 0 {
                     String::new()
                 } else {
@@ -263,7 +261,10 @@ impl App {
                     format!(
                         "{} · {}{suffix}",
                         a.status,
-                        if a.app.is_empty() { "unknown" } else { &a.app }
+                        counted(
+                            if a.app.is_empty() { "unknown" } else { &a.app },
+                            group.len()
+                        )
                     ),
                     Accent,
                 )
@@ -278,61 +279,13 @@ impl App {
                 }
                 (state, if style == Warn { Dim } else { style })
             };
-            c.put(2, 5 + i, if a.is_some() { "●" } else { "○" }, style);
+            c.put(2, 5 + i, if groups.is_empty() { "○" } else { "●" }, style);
             c.put(4, 5 + i, name, Normal);
             line(c, 18, 5 + i, left - 20, &desc, style);
         }
-        if left < w {
-            let x = left + 1;
-            let n = w - x;
-            frame(c, x, 4, n, rows + 2, "ACTIVITY  /  recent samples");
-            for (i, (label, style, metric, max)) in motion::charts().into_iter().enumerate() {
-                c.put(x + 2, i + 5, label, Dim);
-                let value = metric(s);
-                let display = if max.is_some() {
-                    pct(value)
-                } else {
-                    rate(value.map(|v| v as u64))
-                };
-                c.put(x + 8, 5 + i, &chart(self, n - 21, metric, max), style);
-                c.put(w - 2 - width(&display), 5 + i, &display, style);
-            }
-            if rows >= 6 {
-                line(
-                    c,
-                    x + 2,
-                    10,
-                    n - 4,
-                    &format!(
-                        "{} tasks  ·  {} sockets",
-                        s.processes.len(),
-                        s.connections.len()
-                    ),
-                    Dim,
-                );
-            }
-            if rows >= 7 {
-                line(
-                    c,
-                    x + 2,
-                    11,
-                    n - 4,
-                    &format!(
-                        "Up {}  ·  {} findings",
-                        age(s.hardware.uptime as i64),
-                        self.update
-                            .events
-                            .iter()
-                            .filter(|e| e.kind == "detection" && !self.dismissed.contains(e))
-                            .count()
-                    ),
-                    Normal,
-                );
-            }
-        }
         let mut top = 6 + rows;
-        if h >= 25 {
-            let lines = (h - 24).min(4);
+        if height > 9 {
+            let lines = height - 11;
             let mut recent = self
                 .update
                 .events
@@ -344,16 +297,41 @@ impl App {
                     ) && !self.dismissed.contains(e)
                 })
                 .peekable();
-            frame(c, 0, top, w, lines + 2, "RECENT ACTIVITY");
+            frame(c, 0, top, left, lines + 2, "RECENT ACTIVITY");
             if recent.peek().is_none() {
-                c.put(2, top + 1, "No events in this observation window", Dim);
+                c.put(2, top + 1, "No events in this window", Dim);
             }
-            for (i, e) in recent.take(lines).enumerate() {
-                c.put(2, top + 1 + i, &clock(e.at), Dim);
-                line(c, 13, top + 1 + i, 11, &e.kind, color(&e.level));
-                line(c, 25, top + 1 + i, w - 27, &e.title, Normal);
+            for y in top + 1..top + 1 + lines {
+                let Some(e) = recent.next() else {
+                    break;
+                };
+                let mut count = 1;
+                if e.kind == "privacy" && e.resource == "Input" && e.pid.is_some() {
+                    while recent
+                        .next_if(|next| {
+                            next.at == e.at
+                                && next.kind == e.kind
+                                && next.pid == e.pid
+                                && next.title == e.title
+                        })
+                        .is_some()
+                    {
+                        count += 1;
+                    }
+                }
+                let title = if count > 1 {
+                    format!("{} · Input ×{count} · {}", e.app, e.action)
+                } else {
+                    e.title.clone()
+                };
+                c.put(2, y, &clock(e.at), Dim);
+                c.put(11, y, "•", color(&e.level));
+                line(c, 13, y, left - 15, &title, Normal);
             }
             top += lines + 2;
+        }
+        if left == w && h >= 39 {
+            top += 12;
         }
         top
     }

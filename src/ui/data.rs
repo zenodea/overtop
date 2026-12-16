@@ -21,7 +21,6 @@ pub(super) const RESOURCES: [&str; 7] = [
     "Screenshot",
     "Clipboard",
 ];
-pub(super) const SORTS: [&str; 6] = ["CPU", "RAM", "GPU", "Upload", "PID", "Name"];
 pub(super) fn tabs(page: usize) -> &'static [&'static str] {
     match page {
         1 => &["Processes", "Apps", "Tree", "I/O"],
@@ -151,18 +150,20 @@ pub(super) enum Subject {
     Cells,
     Group(String, Vec<u32>),
     Event(usize),
-    Access(Option<usize>),
+    Access(Vec<usize>),
     Connection(usize),
 }
 
 #[derive(Default)]
 pub(super) struct Table {
+    pub sort: Option<(usize, bool)>,
     pub headings: Vec<&'static str>,
     pub widths: Vec<usize>,
     pub rows: Vec<Row>,
     pub empty: &'static str,
 }
 pub(super) struct Row {
+    pub sort_value: Option<columns::Number>,
     pub cells: Vec<String>,
     pub style: Style,
     pub pid: Option<u32>,
@@ -178,6 +179,7 @@ impl Table {
     }
     fn add(&mut self, cells: Vec<String>, style: Style) -> &mut Row {
         self.rows.push(Row {
+            sort_value: None,
             cells,
             style,
             pid: None,
@@ -239,23 +241,6 @@ impl Table {
         self.empty = "No matching events in this window";
     }
 }
-fn process_order(a: &Process, b: &Process, sort: usize) -> std::cmp::Ordering {
-    match sort {
-        1 => b.ram.cmp(&a.ram),
-        2 => b
-            .gpu
-            .partial_cmp(&a.gpu)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        3 => b.tx_bps.cmp(&a.tx_bps),
-        4 => a.pid.cmp(&b.pid),
-        5 => a.name.cmp(&b.name),
-        _ => b
-            .cpu
-            .partial_cmp(&a.cpu)
-            .unwrap_or(std::cmp::Ordering::Equal),
-    }
-    .then_with(|| a.pid.cmp(&b.pid))
-}
 fn add_opt<T: std::ops::Add<Output = T> + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(l), Some(r)) => Some(l + r),
@@ -263,14 +248,24 @@ fn add_opt<T: std::ops::Add<Output = T> + Copy>(a: Option<T>, b: Option<T>) -> O
     }
 }
 pub(super) fn access_for(s: &Snapshot, pid: u32) -> String {
-    s.access
-        .iter()
-        .filter(|a| a.pid == Some(pid))
-        .map(|a| a.resource.as_str())
+    let mut resources = BTreeMap::new();
+    for a in s.access.iter().filter(|a| a.pid == Some(pid)) {
+        *resources.entry(a.resource.as_str()).or_insert(0) += 1;
+    }
+    resources
+        .into_iter()
+        .map(|(name, count)| counted(name, count))
         .collect::<Vec<_>>()
         .join(" ")
 }
-fn process_table(t: &mut Table, s: &Snapshot, tab: usize, sort: usize) {
+pub(super) fn counted(name: &str, count: usize) -> String {
+    if count > 1 {
+        format!("{name} ×{count}")
+    } else {
+        name.into()
+    }
+}
+fn process_table(t: &mut Table, s: &Snapshot, tab: usize, col: usize, reverse: bool) {
     let io = tab == 3;
     let groups = tab == 1;
     t.columns(&[
@@ -364,9 +359,6 @@ fn process_table(t: &mut Table, s: &Snapshot, tab: usize, sort: usize) {
     } else {
         rows.extend(s.processes.iter().map(|p| (p, String::new())));
     }
-    if tab != 2 {
-        rows.sort_by(|a, b| process_order(a.0, b.0, sort));
-    }
     for (p, prefix) in rows {
         let ids = if groups {
             let key = if p.exe.is_empty() { &p.name } else { &p.exe };
@@ -409,11 +401,16 @@ fn process_table(t: &mut Table, s: &Snapshot, tab: usize, sort: usize) {
             ]);
         }
         let r = t.add(cells, style);
+        r.sort_value = columns::number(p, ids.map(Vec::len), tab, col);
         if let Some(ids) = ids {
             r.subject = Subject::Group(p.exe.clone(), ids.clone());
         } else {
             r.pid = Some(p.pid);
         }
+    }
+    if tab != 2 {
+        t.sort = Some((col, columns::descending(tab, col) ^ reverse));
+        columns::order(t, tab, col, reverse);
     }
 }
 // Merge overlapping windows rather than adding concurrent readers' durations twice.
@@ -453,6 +450,35 @@ pub(super) fn stream_summary(s: &Snapshot, events: &[Event], resource: &str) -> 
         age(duration)
     ))
 }
+// Linux reports each distinct input-device path. Group only like-for-like opens
+// from the same attributed process; never merge anonymous streams by app label.
+pub(super) fn access_groups(s: &Snapshot, name: &str) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, a) in s
+        .access
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.resource == name)
+    {
+        if name == "Input"
+            && a.status == "open"
+            && a.pid.is_some()
+            && let Some(group) = groups.iter_mut().find(|group| {
+                let b = &s.access[group[0]];
+                b.pid == a.pid
+                    && b.app == a.app
+                    && b.source == a.source
+                    && b.status == a.status
+                    && b.permission == a.permission
+            })
+        {
+            group.push(i);
+        } else {
+            groups.push(vec![i]);
+        }
+    }
+    groups
+}
 fn privacy(t: &mut Table, s: &Snapshot, events: &[Event]) {
     t.columns(&[
         ("RESOURCE", 16),
@@ -464,36 +490,37 @@ fn privacy(t: &mut Table, s: &Snapshot, events: &[Event]) {
         ("SOURCE", 14),
     ]);
     for name in RESOURCES {
-        let mut any = false;
-        for (index, a) in s
-            .access
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.resource == name)
-        {
-            any = true;
+        let groups = access_groups(s, name);
+        let idle = groups.is_empty();
+        for group in groups {
+            let a = &s.access[group[0]];
+            let same_time = group.iter().all(|&i| s.access[i].since == a.since);
             let r = t.add(
                 vec![
-                    name.into(),
+                    counted(name, group.len()),
                     a.status.clone(),
                     a.app.clone(),
                     a.pid.map(|v| v.to_string()).unwrap_or_else(dash),
                     a.permission.clone(),
-                    age(s.at - a.since),
+                    if same_time {
+                        age(s.at - a.since)
+                    } else {
+                        "varies".into()
+                    },
                     a.source.clone(),
                 ],
                 color(&a.status),
             );
-            r.subject = Subject::Access(Some(index));
+            r.subject = Subject::Access(group);
         }
-        if !any {
+        if idle {
             let (state, style) = evidence(s, name);
             let last = last_access(events, name).map_or_else(
                 || "No history in this window".into(),
                 |e| format!("{} · {} ago · {}", e.app, age(s.at - e.at), e.action),
             );
             let r = t.add(vec![name.into(), state, last], style);
-            r.subject = Subject::Access(None);
+            r.subject = Subject::Access(vec![]);
         }
     }
 }
@@ -629,14 +656,7 @@ fn hardware(t: &mut Table, h: &Hardware, tab: usize) {
     t.columns(&[("RESOURCE", 25), ("READING", 36)]);
     if tab == 1 {
         for (i, &v) in h.cores.iter().enumerate() {
-            t.metric(
-                &format!("CPU {i:02}"),
-                format!(
-                    "{:>7}   {}",
-                    pct(Some(v)),
-                    "▰".repeat((v / 4.).clamp(0., 25.) as usize)
-                ),
-            );
+            t.metric(&format!("CPU {i:02}"), pct(Some(v)));
         }
         return;
     }
@@ -699,7 +719,7 @@ impl App {
         let e = &self.update.events;
         let tab = self.tab;
         match self.page {
-            0 | 1 => process_table(&mut t, s, tab, self.sort),
+            0 | 1 => process_table(&mut t, s, tab, self.sort, self.reverse),
             2 => match tab {
                 0 => privacy(&mut t, s, e),
                 1 => t.events(e, "privacy", "", &[]),
@@ -745,8 +765,14 @@ impl App {
         if !self.query.is_empty() {
             let query = self.query.to_lowercase();
             t.rows.retain(|r| {
-                r.cells.iter().any(|v| v.to_lowercase().contains(&query))
-                    || self.detail_matches(r, &query)
+                if let Some(col) = self.filter_column {
+                    r.cells
+                        .get(col)
+                        .is_some_and(|v| v.to_lowercase().contains(&query))
+                } else {
+                    r.cells.iter().any(|v| v.to_lowercase().contains(&query))
+                        || self.detail_matches(r, &query)
+                }
             });
         }
         t

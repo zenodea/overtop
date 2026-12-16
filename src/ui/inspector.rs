@@ -102,10 +102,25 @@ impl Dialog {
             ("Enter", "Inspect or change setting"),
             ("Esc", "Close or clear filter"),
             ("/", "Filter current window"),
+            (
+                "Header letter",
+                "Sort by that column · repeat to reverse. Click works too.",
+            ),
+            (
+                "f then letter",
+                "Filter just that process column · or f then click its header",
+            ),
             ("s", "Cycle process sort"),
             ("!", "Process action · retype the PID to confirm"),
             ("d", "Dismiss a finding for this session"),
-            ("t", "Jump to event, Unix time or duration ago (5m, 1h)"),
+            (
+                "t",
+                "Timeline · arrows, wheel or click · Enter views the sample",
+            ),
+            (
+                "T",
+                "Precise jump to event, Unix time or duration ago (5m, 1h)",
+            ),
             ("Space", "Freeze or resume"),
             ("← →  L", "Step through history · L returns to live"),
             ("c", "Check monitoring coverage"),
@@ -126,7 +141,7 @@ impl Dialog {
         );
         d.field(
             "Graphs",
-            "Recent samples. Transfer scales follow recent peaks.",
+            "Overview waves follow recent peaks, except RAM (0–100%). Meters always use 0–100%.",
             Normal,
         );
         d.field(
@@ -415,17 +430,18 @@ impl App {
         d
     }
 
-    fn access_dialog(&self, resource: &str, index: Option<usize>) -> Dialog {
+    fn access_dialog(&self, title: &str, indices: &[usize]) -> Dialog {
         let s = &self.update.snapshot;
         let events = &self.update.events;
-        let access = index.map(|i| &s.access[i]);
+        let access = indices.first().map(|&i| &s.access[i]);
+        let resource = access.map_or(title, |a| a.resource.as_str());
         let (status, tone) = access.map_or_else(
             || evidence(s, resource),
             |a| (a.status.clone(), color(&a.status)),
         );
         let mut d = Dialog::new(
             "Privacy",
-            resource,
+            title,
             format!("● {}", status.to_uppercase()),
             tone,
             s.at,
@@ -438,20 +454,36 @@ impl App {
             if a.source == "PipeWire" {
                 d.attribution(&a.app, resource);
             }
-            d.field("Device", &a.device, Normal);
+            if resource == "Input" && a.status == "open" {
+                d.field("Open devices", "An open input device does not show whether keys or pointer activity were read.", Normal);
+            }
             d.pair(
                 fact("Source", &a.source, Blue),
                 fact("Permission", &a.permission, Normal),
             );
-            d.pair(
-                fact("Observed since", timestamp(a.since), Normal),
-                fact("Duration", age(s.at - a.since), Bold),
-            );
+            if indices.len() == 1 {
+                d.field("Device", &a.device, Normal);
+                d.pair(
+                    fact("Observed since", timestamp(a.since), Normal),
+                    fact("Duration", age(s.at - a.since), Bold),
+                );
+            }
             if let Some(p) = a.pid.and_then(|pid| s.process(pid)) {
                 d.field("Executable", &p.exe, Normal);
                 d.pair(
                     fact("CPU", pct(p.cpu), Blue),
                     fact("↑ Upload", rate(p.tx_bps), Purple),
+                );
+            }
+        }
+        if indices.len() > 1 {
+            d.section("INPUT DEVICES  /  OBSERVED SINCE");
+            for &i in indices {
+                let a = &s.access[i];
+                d.field(
+                    age(s.at - a.since),
+                    format!("{}  ·  {}", a.device, timestamp(a.since)),
+                    Normal,
                 );
             }
         }
@@ -549,7 +581,7 @@ impl App {
                     || e.pid.is_some_and(|pid| has(&pid.to_string()))
             }
             Subject::Access(i) => {
-                self.access_dialog(&r.cells[0], *i)
+                self.access_dialog(&r.cells[0], i)
                     .blocks
                     .iter()
                     .any(|b| match b {
@@ -573,7 +605,7 @@ impl App {
         match &r.subject {
             Subject::Connection(i) => self.connection_dialog(&s.connections[*i]),
             Subject::Event(i) => Self::event_dialog(&self.update.events[*i]),
-            Subject::Access(i) => self.access_dialog(&r.cells[0], *i),
+            Subject::Access(i) => self.access_dialog(&r.cells[0], i),
             Subject::Cells | Subject::Group(..) => {
                 let mut d = Dialog::new(tabs(self.page)[self.tab], &r.cells[0], "", Accent, s.at);
                 for (label, value) in headings.iter().zip(&r.cells).skip(1) {

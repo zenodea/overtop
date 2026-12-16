@@ -44,17 +44,53 @@ pub(super) struct Timeline {
 }
 
 impl App {
-    pub(super) fn open_timeline(&mut self) -> Result<(), String> {
+    fn samples(&self) -> Result<Samples, String> {
         let path = config::db_path();
         let db = if path.try_exists().map_err(|e| e.to_string())? {
             Some(Store::open(&path, false)?)
         } else {
             None
         };
-        let samples = Samples {
+        Ok(Samples {
             db,
             session: self.frames.iter().map(|s| s.at).collect(),
+        })
+    }
+
+    pub(super) fn step(&mut self, forward: bool) -> Result<(), String> {
+        let at = self.update.snapshot.at;
+        let samples = self.samples()?;
+        let target = if forward {
+            samples
+                .edge(at.saturating_add(1), i64::MAX, false)?
+                .ok_or("At most recent sample · L returns to live")?
+        } else {
+            samples
+                .edge(0, at.saturating_sub(1), true)?
+                .ok_or("At oldest available sample")?
         };
+        self.jump_exact(target, samples.db.as_ref())
+    }
+
+    pub(super) fn jump(&mut self, at: i64) -> Result<(), String> {
+        let samples = self.samples()?;
+        let target = samples.edge(0, at, true)?.ok_or(if samples.db.is_none() {
+            "Outside session history · run overtop daemon for persistent history"
+        } else {
+            "No snapshot at or before that time"
+        })?;
+        self.jump_exact(target, samples.db.as_ref())?;
+        if at - target > 10 {
+            self.message = format!(
+                "Nearest earlier sample · {} before requested time",
+                age(at - target)
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_timeline(&mut self) -> Result<(), String> {
+        let samples = self.samples()?;
         let event = self.current().and_then(|row| row.at);
         self.timeline = Some(Timeline::new(samples, self.update.snapshot.at, event)?);
         Ok(())
@@ -67,7 +103,7 @@ impl App {
         match key {
             Key::Esc => (),
             Key::Char('L') => self.back_live(),
-            Key::Enter => return self.jump_exact(timeline.at),
+            Key::Enter => return self.jump_exact(timeline.at, timeline.samples.db.as_ref()),
             _ => {
                 timeline.seek(key)?;
                 self.timeline = Some(timeline);

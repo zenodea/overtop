@@ -21,6 +21,7 @@ pub enum Key {
     Ctrl(char),
     ScrollUp,
     ScrollDown,
+    Click(usize, usize),
 }
 
 #[derive(Default)]
@@ -140,6 +141,13 @@ fn sequence(seq: &[u8]) -> Option<Key> {
         b"5~" => PageUp,
         b"6~" => PageDown,
         b"Z" => BackTab,
+        [b'<', b'0', b';', coords @ .., b'M'] => {
+            let (x, y) = std::str::from_utf8(coords).ok()?.split_once(';')?;
+            Click(
+                x.parse::<usize>().ok()?.checked_sub(1)?,
+                y.parse::<usize>().ok()?.checked_sub(1)?,
+            )
+        }
         [b'<', b'6', b'4', b';', .., b'M'] => ScrollUp,
         [b'<', b'6', b'5', b';', .., b'M'] => ScrollDown,
         _ => return None,
@@ -180,10 +188,15 @@ mod tests {
         input
             .bytes
             .extend_from_slice(b"\x1b[<0;1;1M\x1b[<65;2;1M\x1b[200~q\r\x1b[20");
+        assert_eq!(input.next(), Some(Click(0, 0)));
         assert_eq!(input.next(), Some(ScrollDown));
         assert_eq!(input.next(), None);
         input.bytes.extend_from_slice(b"1~\x1b[<64;2;1M");
         assert_eq!(input.next(), Some(ScrollUp));
+        input
+            .bytes
+            .extend_from_slice(b"\x1b[<0;12;6m\x1b[<0;0;1M\x1b[<0;45;7M");
+        assert_eq!(input.next(), Some(Click(44, 6)));
         assert_eq!(input.next(), None);
     }
 }

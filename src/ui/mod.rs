@@ -1,4 +1,6 @@
 //! Shared time cursor, navigation and inspector. Collectors run off the terminal thread.
+mod columns;
+mod dashboard;
 mod data;
 mod inspector;
 mod motion;
@@ -6,6 +8,7 @@ mod render;
 mod table;
 #[cfg(test)]
 mod tests;
+mod timeline;
 use self::{data::*, inspector::Dialog};
 use crate::{
     actions, config,
@@ -26,7 +29,8 @@ enum Mode {
     Past,
 }
 enum Prompt {
-    Filter,
+    Column,
+    Filter(Option<(usize, &'static str)>),
     Time,
     Action(Process),
     Confirm(Process, String),
@@ -36,7 +40,11 @@ enum Prompt {
 impl Prompt {
     fn label(&self) -> String {
         match self {
-            Self::Filter => "Filter this table · Enter apply / Esc cancel".into(),
+            Self::Column => {
+                "Filter by column · click a header or press its highlighted letter".into()
+            }
+            Self::Filter(None) => "Filter all columns · Enter apply / Esc cancel".into(),
+            Self::Filter(Some((_, label))) => format!("Filter {label} · Enter apply / Esc cancel"),
             Self::Time => "Jump back: 5m, 2h, 1d, or Unix seconds · Enter go / Esc cancel".into(),
             Self::Action(p) => format!(
                 "PID {} · pause / resume / terminate / kill / nice+ / nice- / affinity:0,1",
@@ -63,7 +71,11 @@ struct App {
     tab: usize,
     index: usize,
     sort: usize,
+    reverse: bool,
+    table_header: Option<(usize, usize)>,
+    filter_column: Option<usize>,
     dialog: Option<Dialog>,
+    timeline: Option<timeline::Timeline>,
     prompt: Option<Prompt>,
     input: String,
     query: String,
@@ -85,8 +97,12 @@ impl App {
             page: 0,
             tab: 0,
             index: 0,
-            sort: 0,
+            sort: 2,
+            reverse: false,
+            table_header: None,
+            filter_column: None,
             dialog: None,
+            timeline: None,
             prompt: None,
             input: String::new(),
             query: String::new(),
@@ -121,9 +137,15 @@ impl App {
         }
     }
     fn change(&mut self, page: usize, tab: usize) {
+        if self.tab != tab {
+            self.sort = 2;
+            self.reverse = false;
+        }
+        self.table_header = None;
         self.page = page;
         self.tab = tab;
         self.index = 0;
+        self.filter_column = None;
         self.query.clear();
         self.dialog = None;
     }
@@ -139,8 +161,26 @@ impl App {
         let i = self.index.min(rows.len() - 1);
         Some(rows.swap_remove(i))
     }
-    fn jump(&mut self, at: i64) -> Result<(), String> {
-        let from_memory = self.frames.iter().rev().find(|s| s.at <= at).cloned();
+    // Always end at the displayed observation, even after the live ring rolls past it.
+    // Saved series already contain their history; do not append overlapping live samples.
+    fn history(&self) -> impl Iterator<Item = &Snapshot> {
+        let current = &self.update.snapshot;
+        let session = self
+            .frames
+            .iter()
+            .rev()
+            .take_while(|_| self.archive.is_empty());
+        let prior = self
+            .archive
+            .iter()
+            .rev()
+            .chain(session)
+            .filter(move |s| s.at < current.at);
+        std::iter::once(current).chain(prior)
+    }
+    fn jump_exact(&mut self, at: i64, db: Option<&Store>) -> Result<(), String> {
+        let expired = "Sample expired · reopen timeline";
+        let from_memory = self.frames.iter().rev().find(|s| s.at == at).cloned();
         let mut archive = Vec::new();
         let (snapshot, events) = if let Some(s) = from_memory {
             let recent = self.pending.as_ref().unwrap_or(&self.update);
@@ -152,17 +192,13 @@ impl App {
                 .collect();
             (s, e)
         } else {
-            if !config::db_path().exists() {
-                return Err(
-                    "Outside session history · run overtop daemon for persistent history".into(),
-                );
-            }
-            let db = Store::open(&config::db_path(), false)?;
-            archive = db.series(0, at, 32)?;
+            let db = db.ok_or(expired)?;
+            archive = db.series(0, at, motion::WINDOW)?;
             let s = archive
                 .last()
+                .filter(|s| s.at == at)
                 .cloned()
-                .ok_or("No snapshot at or before that time")?;
+                .ok_or(expired)?;
             let mut e = db.events(0, s.at, "", "", 1200)?;
             e.retain(|e| e.kind != "privacy");
             e.extend(db.events(0, s.at, "privacy", "", 400)?);
@@ -171,12 +207,6 @@ impl App {
         };
         self.archive = archive;
         self.mode = Mode::Past;
-        if at > snapshot.at + 10 {
-            self.message = format!(
-                "Nearest earlier sample · {} before requested time",
-                age(at - snapshot.at)
-            );
-        }
         let next = Update {
             snapshot,
             events,
@@ -190,27 +220,6 @@ impl App {
         self.index = 0;
         self.dialog = None;
         Ok(())
-    }
-    fn step(&mut self, forward: bool) -> Result<(), String> {
-        let at = self.update.snapshot.at;
-        if forward {
-            if let Some(s) = self.frames.iter().find(|s| s.at > at)
-                && self.frames.front().is_some_and(|f| f.at <= at)
-            {
-                return self.jump(s.at);
-            }
-            if config::db_path().exists() {
-                let db = Store::open(&config::db_path(), false)?;
-                if let Some(s) = db.after(at)? {
-                    return self.jump(s.at);
-                }
-            }
-            if let Some(s) = self.frames.iter().find(|s| s.at > at) {
-                return self.jump(s.at);
-            }
-            return Err("At most recent sample · L returns to live".into());
-        }
-        self.jump(at - 1)
     }
     fn back_live(&mut self) {
         if let Some(latest) = self.pending.take() {
@@ -271,7 +280,9 @@ impl App {
         };
         let text = std::mem::take(&mut self.input);
         match prompt {
-            Prompt::Filter => {
+            Prompt::Column => (),
+            Prompt::Filter(scope) => {
+                self.filter_column = scope.map(|(col, _)| col).filter(|_| !text.is_empty());
                 self.query = text;
                 self.index = 0;
             }
@@ -352,12 +363,47 @@ impl App {
         self.dialog = Some(self.describe(row, &table.headings));
         Ok(())
     }
+    fn column_key(&self, key: Key) -> Option<usize> {
+        if self.page > 1 || self.tab == 2 {
+            return None;
+        }
+        match key {
+            Key::Char(k) => columns::shortcut(self.tab, k),
+            Key::Click(x, y) => {
+                let (w, row) = self.table_header?;
+                if y != row {
+                    return None;
+                }
+                table::column_at(&self.table(), w, x)
+            }
+            _ => None,
+        }
+    }
     fn handle(&mut self, key: Key) -> Result<bool, String> {
         use Key::*;
         if key == Ctrl('c') {
             return Ok(true);
         }
         self.message.clear();
+        if self.timeline.is_some() {
+            if key == Char('q') {
+                return Ok(true);
+            }
+            self.timeline_key(key)?;
+            return Ok(false);
+        }
+        if matches!(self.prompt, Some(Prompt::Column)) {
+            if key == Esc {
+                self.prompt = None;
+            } else if let Some(col) = self.column_key(key) {
+                let label = self.table().headings[col];
+                self.ask(Prompt::Filter(Some((col, label))));
+                if self.filter_column == Some(col) {
+                    self.input = self.query.clone();
+                }
+            }
+            return Ok(false);
+        }
         if self.prompt.is_some() {
             match key {
                 Esc => self.prompt = None,
@@ -389,6 +435,12 @@ impl App {
             }
             return Ok(false);
         }
+        if let Some(col) = self.column_key(key) {
+            self.reverse = self.sort == col && !self.reverse;
+            self.sort = col;
+            self.index = 0;
+            return Ok(false);
+        }
         match key {
             Char('q') => return Ok(true),
             Char(ch @ '1'..='9') => self.change((ch as u8 - b'1') as usize, 0),
@@ -402,17 +454,20 @@ impl App {
                 }
             }
             Char('/') => {
-                self.ask(Prompt::Filter);
+                self.ask(Prompt::Filter(None));
                 self.input = self.query.clone();
             }
-            Char('t') => {
+            Char('f') if self.page <= 1 && self.tab != 2 => self.ask(Prompt::Column),
+            Char('t') => self.open_timeline()?,
+            Char('T') => {
                 self.ask(Prompt::Time);
                 if let Some(at) = self.current().and_then(|r| r.at) {
                     self.input = at.to_string();
                 }
             }
-            Char('s') if self.page <= 1 => {
-                self.sort = (self.sort + 1) % SORTS.len();
+            Char('s') if self.page <= 1 && self.tab != 2 => {
+                self.sort = (self.sort + 1) % columns::keys(self.tab).len();
+                self.reverse = false;
                 self.index = 0;
             }
             Char('!') => {
@@ -437,6 +492,7 @@ impl App {
             }
             Esc => {
                 self.query.clear();
+                self.filter_column = None;
                 self.index = 0;
             }
             Enter => self.inspect()?,
@@ -505,8 +561,9 @@ pub fn run() -> Result<(), String> {
                         let animate = state.mode == Mode::Live
                             && state.dialog.is_none()
                             && state.prompt.is_none()
+                            && state.timeline.is_none()
                             && (state.page == 0
-                                || (state.page == 4 && state.tab == 1 && state.query.is_empty()))
+                                || (state.page == 4 && state.tab <= 1 && state.query.is_empty()))
                             && state.update.snapshot.at != update.snapshot.at;
                         state.accept(update);
                         if animate {
@@ -539,7 +596,7 @@ pub fn run() -> Result<(), String> {
                 if dirty {
                     scene = state.render(w, h);
                 }
-                let duration = if state.dialog.is_some() { 0.16 } else { 0.26 };
+                let duration = if state.dialog.is_some() { 0.42 } else { 0.56 };
                 let t = transition.map_or(1., |start| {
                     (tick.duration_since(start).as_secs_f64() / duration).min(1.)
                 });
@@ -550,7 +607,7 @@ pub fn run() -> Result<(), String> {
                     if w >= 52 && h >= 13 {
                         dialog.highlight(&mut scene, t);
                     }
-                } else {
+                } else if !dirty || t < 1. {
                     motion::paint(state, &mut scene, w, h, t);
                 }
             } else {
