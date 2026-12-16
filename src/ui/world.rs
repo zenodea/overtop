@@ -561,14 +561,38 @@ impl World {
     }
 
     /// Follow who holds which device, and say so when it changes.
+    /// The app on screen that a reported name belongs to: "Google Chrome input" is chrome.
+    fn known_app(&self, name: &str) -> String {
+        let Some(plain) = name.strip_suffix(" (reported)") else {
+            return name.into();
+        };
+        let same = |app: &&String| {
+            let mut words = plain.split_whitespace();
+            app.eq_ignore_ascii_case(plain) || words.any(|w| app.eq_ignore_ascii_case(w))
+        };
+        self.apps.keys().find(same).map_or(plain, |a| a).into()
+    }
     fn watch(&mut self, events: &[Event], first: bool) {
         let mut held: Vec<(String, String, String, String, i64)> = vec![];
+        let heard = |r: &str| {
+            let mut all = self.snap.access.iter();
+            all.any(|a| a.resource == r && a.status == "streaming")
+        };
         for a in &self.snap.access {
+            // The sound server holds the device for whoever listens. Once that is known, it is
+            // only the messenger.
+            let server = matches!(
+                a.app.as_str(),
+                "pipewire" | "pipewire-pulse" | "wireplumber" | "pulseaudio"
+            );
+            if server && a.status == "open" && heard(&a.resource) {
+                continue;
+            }
             let app = a
                 .pid
                 .and_then(|p| self.snap.process(p))
                 .and_then(|p| label(&self.snap, p))
-                .unwrap_or_else(|| a.app.clone());
+                .unwrap_or_else(|| self.known_app(&a.app));
             match held.iter_mut().find(|h| h.0 == a.resource && h.1 == app) {
                 Some(h) => h.4 = h.4.min(a.since),
                 None => held.push((
@@ -589,7 +613,7 @@ impl World {
                     let ago = |t: i64| self.now - (self.snap.at - t) as f64;
                     self.devices.push(Device {
                         resource: e.resource.clone(),
-                        app: e.app.clone(),
+                        app: self.known_app(&e.app),
                         status: e.access_status.clone(),
                         source: "history".into(),
                         from: ago(since),

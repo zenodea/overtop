@@ -3,14 +3,26 @@ def captures($kind):
     .["media.class"] == ("Stream/Input/" + $kind) or
     (.["media.class"] == null and .["media.category"] == "Capture" and .["media.type"] == $kind);
 
-def resource($src; $dst; $producer):
+# Every node whose sound can reach the given ones: over links, and inside an effect or loopback,
+# whose parts share a group without being linked.
+def upstream($feeds):
+    . as $seen | ([.[], ($feeds[.[] | tostring] // [] | .[])] | unique) as $all |
+    if $all == $seen then $all else $all | upstream($feeds) end;
+
+def real_microphone:
+    .["media.class"] == "Audio/Source" and (.["node.virtual"] | tostring) != "true" and
+    .["device.class"] != "monitor";
+
+def resource($src; $dst; $producer; $origins):
     $src["media.class"] as $class |
     if $dst | captures("Audio") then
         if $class == "Audio/Sink" or $class == "Stream/Output/Audio" or
            $src["device.class"] == "monitor" or (($src["node.name"] // "") | endswith(".monitor")) then
             "System audio"
-        elif $class == "Audio/Source" and ($src["node.virtual"] | tostring) != "true" and
-             ($dst["stream.capture.sink"] | tostring) != "true" then
+        # Noise removal and effects sit between a microphone and the app that listens.
+        elif ($class == "Audio/Source" or $class == "Audio/Source/Virtual") and
+             ($dst["stream.capture.sink"] | tostring) != "true" and
+             any($src, $origins[]; real_microphone) then
             "Microphone"
         else empty end
     elif ($dst | captures("Video")) and
@@ -31,11 +43,17 @@ def client($graph):
 if type != "array" or (any(.[]; .type == "PipeWire:Interface:Node") | not)
 then error("Missing PipeWire graph") else . end |
 INDEX(.[]; .id) as $graph |
-.[] | select(.type == "PipeWire:Interface:Link" and .info.state == "active") | .info as $link |
+[.[] | select(.type == "PipeWire:Interface:Link" and .info.state == "active") | .info] as $links |
+([.[] | select(running_node) | {id, group: .info.props["node.link-group"]}]) as $nodes |
+(reduce ($links[] | [."input-node-id", ."output-node-id"]) as [$to, $from] ({}; .[$to | tostring] += [$from]) |
+ reduce ($nodes | group_by(.group)[] | select(.[0].group != null) | map(.id)) as $group
+   (.; reduce $group[] as $id (.; .[$id | tostring] += $group))) as $feeds |
+$links[] as $link |
 ($graph[($link["output-node-id"] | tostring)] | running_node) as $src |
 ($graph[($link["input-node-id"] | tostring)] | running_node) as $dst |
 ($dst | client($graph)) as $owner |
-resource($src; $dst; ($src | client($graph) | .["application.process.binary"])) as $resource |
+[[$link["output-node-id"]] | upstream($feeds)[] | $graph[tostring] | running_node] as $origins |
+resource($src; $dst; ($src | client($graph) | .["application.process.binary"]); $origins) as $resource |
 # Don't retain window titles, media names or command lines.
 [$resource,
  (if $resource == "Screen" or $src["media.class"] == "Stream/Output/Audio" then null

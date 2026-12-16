@@ -420,7 +420,9 @@ impl App {
             }
             1 => self.view.socket(pick).map(|c| self.connection_dialog(c)),
             3 => {
-                let group = access_groups(s, pick).into_iter().next();
+                let mut groups = access_groups(s, pick);
+                groups.sort_by_key(|g| s.access[g[0]].status != "streaming");
+                let group = groups.into_iter().next();
                 Some(self.access_dialog(pick, &group.unwrap_or_default()))
             }
             _ => {

@@ -621,3 +621,45 @@ fn vpn_traffic_is_not_counted_twice() {
     assert_eq!(total_net(&s, false, card), Some(101));
     assert_eq!(total_net(&s, false, |_| false), Some(191)); // a container has no card
 }
+
+#[test]
+fn the_listening_app_is_named_instead_of_the_sound_server() {
+    let mut u = sample(1_800_000_000);
+    let s = &mut u.snapshot;
+    for (pid, name) in [(300, "zen"), (301, "pipewire")] {
+        s.processes.push(Process {
+            pid,
+            name: name.into(),
+            ram: 1 << 30,
+            ..Default::default()
+        });
+    }
+    s.access[0].pid = None;
+    s.access[0].app = "Zen (reported)".into();
+    s.access.push(Access {
+        resource: "Microphone".into(),
+        app: "pipewire".into(),
+        pid: Some(301),
+        status: "open".into(),
+        ..Default::default()
+    });
+    let mut a = App::new(u, 0.);
+    let view = a.render(150, 40).plain();
+    assert!(view.contains("zen · microphone") && !view.contains("pipewire ·"));
+    let zen = view.lines().find(|l| l.contains(" zen ")).unwrap();
+    assert!(zen.contains("microphone"));
+    a.change(3, 0);
+    a.handle(Key::Char('i')).unwrap();
+    assert!(
+        a.render(150, 40)
+            .plain()
+            .contains("Reported by the app · not verified")
+    );
+    // Without a known listener the sound server is all there is to show.
+    let mut next = sample(1_800_000_002);
+    next.snapshot.processes = a.update.snapshot.processes.clone();
+    next.snapshot.access = a.update.snapshot.access[1..].to_vec();
+    a.handle(Key::Esc).unwrap();
+    a.accept(next);
+    assert!(a.render(150, 40).plain().contains("pipewire · microphone"));
+}

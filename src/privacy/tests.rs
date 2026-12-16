@@ -122,3 +122,48 @@ fn coverage_without_process_snapshot() {
     assert!(s.access.is_empty());
     assert_eq!(s.sources[0].state, "unavailable");
 }
+
+#[test]
+fn a_microphone_behind_effects_is_still_a_microphone() {
+    if !jq_available() {
+        return;
+    }
+    // Microphone, effect, virtual source, and only then the app.
+    let node = |id: u32, props: &str| {
+        format!(
+            r#"{{"id":{id},"type":"PipeWire:Interface:Node","info":{{"state":"running","props":{{{props}}}}}}}"#
+        )
+    };
+    let link = |from: u32, to: u32| {
+        format!(
+            r#"{{"id":{},"type":"PipeWire:Interface:Link","info":{{"state":"active","output-node-id":{from},"input-node-id":{to}}}}}"#,
+            from * 100 + to
+        )
+    };
+    let source = r#""media.class":"Audio/Source","node.description":"Headset""#;
+    let group = r#""node.link-group":"fx""#;
+    let effect = format!(r#"{group},"media.category":"Duplex""#);
+    let output = format!(r#"{group},"media.class":"Audio/Source/Virtual","node.virtual":true"#);
+    let app = r#""client.id":9,"media.class":"Stream/Input/Audio""#;
+    let client = r#"{"id":9,"type":"PipeWire:Interface:Client","info":{"props":{"application.name":"Zen","pipewire.sec.pid":1,"application.process.id":300}}}"#;
+    let nodes = [
+        node(1, source),
+        node(2, &effect),
+        node(3, &output),
+        node(4, app),
+    ]
+    .join(",");
+    let resources = |links: &[String]| {
+        let access = graph(&format!("[{client},{nodes},{}]", links.join(",")));
+        access
+            .into_iter()
+            .map(|a| (a.resource, a.app))
+            .collect::<Vec<_>>()
+    };
+    let zen = vec![("Microphone".to_string(), "Zen (reported)".to_string())];
+    assert_eq!(resources(&[link(1, 2), link(2, 3), link(3, 4)]), zen);
+    // A loopback's two halves share a group and no link.
+    assert_eq!(resources(&[link(1, 2), link(3, 4)]), zen);
+    // Nothing real feeds it, for example a soundboard.
+    assert!(resources(&[link(2, 3), link(3, 4)]).is_empty());
+}
