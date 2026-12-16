@@ -312,7 +312,7 @@ impl World {
                 push(
                     &mut self.load[i],
                     now,
-                    total_net(&s, up).unwrap_or(0) as f64,
+                    total_net(&s, up, physical).unwrap_or(0) as f64,
                 );
             }
         }
@@ -651,8 +651,10 @@ impl World {
     }
 }
 
-/// A VPN's traffic also crosses the real card. Count only real cards, once.
 pub(super) fn physical(card: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return card.starts_with("en");
+    }
     Path::new(&format!("/sys/class/net/{card}/device")).exists()
 }
 /// The names of plugged in USB devices.

@@ -130,10 +130,12 @@ pub(super) fn timestamp(at: i64) -> String {
     let year = y + era * 400 + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{date:02} {time}")
 }
-pub(super) fn total_net(s: &Snapshot, upload: bool) -> Option<u64> {
+/// What went through the real cards. A VPN or a bridge passes the same bytes on once more.
+pub(super) fn total_net(s: &Snapshot, upload: bool, real: impl Fn(&str) -> bool) -> Option<u64> {
+    let any = s.interfaces.iter().any(|i| real(&i.name));
     s.interfaces
         .iter()
-        .filter(|i| i.name != "lo" && i.name != "lo0")
+        .filter(|i| !i.name.starts_with("lo") && (!any || real(&i.name)))
         .filter_map(|i| if upload { i.tx_bps } else { i.rx_bps })
         .reduce(u64::saturating_add)
 }

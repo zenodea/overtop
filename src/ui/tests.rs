@@ -606,3 +606,18 @@ fn open_inspectors_follow_their_process_and_device() {
     a.accept(next);
     assert!(a.render(110, 34).plain().contains("No longer in use"));
 }
+
+#[test]
+fn vpn_traffic_is_not_counted_twice() {
+    let mut s = Snapshot::default();
+    for (name, rx) in [("lo", 7), ("wlan0", 100), ("tailscale0", 90), ("eth0", 1)] {
+        s.interfaces.push(Interface {
+            name: name.into(),
+            rx_bps: Some(rx),
+            ..Default::default()
+        });
+    }
+    let card = |n: &str| matches!(n, "wlan0" | "eth0");
+    assert_eq!(total_net(&s, false, card), Some(101));
+    assert_eq!(total_net(&s, false, |_| false), Some(191)); // a container has no card
+}
