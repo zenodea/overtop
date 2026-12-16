@@ -39,7 +39,7 @@ struct Seen {
 #[derive(Default)]
 pub struct Collector {
     sampled: Option<Instant>,
-    interfaces: HashMap<String, Bytes>,
+    interfaces: HashMap<String, Interface>,
     sockets: HashMap<Socket, Seen>,
 }
 
@@ -55,8 +55,8 @@ impl Collector {
             .sampled
             .replace(now)
             .map_or(0.0, |t| (now - t).as_secs_f64());
-        self.interfaces(s, elapsed);
-        self.sockets(s, elapsed);
+        self.interfaces(s, elapsed, cfg.detailed);
+        self.sockets(s, elapsed, cfg.detailed);
         if cfg.detailed {
             packet_counters(s);
         } else {
@@ -68,21 +68,18 @@ impl Collector {
         }
     }
 
-    fn interfaces(&mut self, s: &mut Snapshot, elapsed: f64) {
+    fn interfaces(&mut self, s: &mut Snapshot, elapsed: f64, detailed: bool) {
         let previous = std::mem::take(&mut self.interfaces);
         let result = table("dev", 2, |line| {
             let mut entry = interface(line)?;
             if let Some(old) = previous.get(&entry.name) {
                 entry.rx_bps = rate(entry.rx, old.rx, elapsed);
                 entry.tx_bps = rate(entry.tx, old.tx, elapsed);
+                if detailed {
+                    packet_deltas(&entry, old, elapsed, &mut s.system);
+                }
             }
-            self.interfaces.insert(
-                entry.name.clone(),
-                Bytes {
-                    rx: entry.rx,
-                    tx: entry.tx,
-                },
-            );
+            self.interfaces.insert(entry.name.clone(), entry.clone());
             s.interfaces.push(entry);
             Some(())
         });
@@ -104,7 +101,7 @@ impl Collector {
         }
     }
 
-    fn sockets(&mut self, s: &mut Snapshot, elapsed: f64) {
+    fn sockets(&mut self, s: &mut Snapshot, elapsed: f64, detailed: bool) {
         let mut rows = Vec::new();
         let mut gaps = Vec::new();
         for (file, protocol) in [
@@ -136,11 +133,15 @@ impl Collector {
         }
 
         let mut totals = HashMap::new();
+        let mut stats = detailed.then(diag::Stats::default);
         let mut errors = Vec::new();
         for v6 in [false, true] {
-            if let Err(e) = diag::collect(v6, &mut totals) {
+            if let Err(e) = diag::collect(v6, &mut totals, &mut stats) {
                 errors.push(format!("IPv{}: {e}", if v6 { 6 } else { 4 }));
             }
+        }
+        if let Some(stats) = stats {
+            stats.emit(&mut s.system);
         }
         let (owners, timed_out) = owners(&s.processes);
         for process in &mut s.processes {
@@ -356,6 +357,39 @@ fn socket(line: &str, protocol: &'static str) -> Option<(Socket, &'static str)> 
     ))
 }
 
+fn packet_deltas(now: &Interface, old: &Interface, elapsed: f64, metrics: &mut Vec<Metric>) {
+    if elapsed <= 0.0 {
+        return;
+    }
+    for (dir, packets, bytes) in [
+        (
+            "RX",
+            now.rx_packets.checked_sub(old.rx_packets),
+            now.rx.checked_sub(old.rx),
+        ),
+        (
+            "TX",
+            now.tx_packets.checked_sub(old.tx_packets),
+            now.tx.checked_sub(old.tx),
+        ),
+    ] {
+        // A counter reset invalidates this direction's interval.
+        let (Some(packets), Some(bytes)) = (packets, bytes) else {
+            continue;
+        };
+        metrics.push(Metric {
+            name: format!("Network · {} {dir} packets/s", now.name),
+            value: format!("{:.2}", packets as f64 / elapsed),
+        });
+        if packets != 0 {
+            metrics.push(Metric {
+                name: format!("Network · {} {dir} mean B/pkt", now.name),
+                value: format!("{:.1}", bytes as f64 / packets as f64),
+            });
+        }
+    }
+}
+
 fn packet_counters(s: &mut Snapshot) {
     let mut errors = Vec::new();
     for path in ["/proc/net/snmp", "/proc/net/snmp6"] {
@@ -371,7 +405,7 @@ fn packet_counters(s: &mut Snapshot) {
         }
     }
     let state = ["ok", "partial", "unavailable"][errors.len()];
-    errors.push("Kernel protocol counters · cumulative, no packet capture".into());
+    errors.push("Cumulative protocol counts; interface deltas per interval; established TCP smoothed RTT, send MSS and lifetime retransmits when available. No packet capture".into());
     s.source("Packet counters", state, errors.join("; "));
 }
 
