@@ -60,6 +60,7 @@ record!(Snapshot {
 record!(Event {
     at: i64, kind: String, action: String, level: String, resource: String,
     pid: Option<u32>, start: i64, app: String, title: String, detail: String,
+    access_status: String, observed_since: Option<i64>,
 });
 
 impl Snapshot {

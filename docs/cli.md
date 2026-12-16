@@ -23,7 +23,7 @@ All queries in this table accept `--at EPOCH` to select the **latest recorded sa
 
 | Command | JSON `data` | Selection |
 | --- | --- | --- |
-| `status` | `{processes, connections, active_access}` | Counts of processes, sockets and open/streaming observations |
+| `status` | `{processes, connections, streams, open_handles}` | Counts of visible processes, sockets, streams and handles; an open device is not evidence of recording |
 | `doctor` | Source array | Collector `name`, `state` and `detail` |
 | `hardware` | Hardware | CPU, memory, swap, disk, GPU, uptime, load, sensors |
 | `processes` | Process array | **list**: PID, name, executable path or user. `--sort cpu` (default), `ram`, `gpu`, `upload`, `download`, `read`, `write` descending, unknown last; `pid` ascending. Ties by PID. |
@@ -58,6 +58,6 @@ Pass `--json` anywhere in a query for one JSON object, no terminal formatting. S
 {"schema_version":1,"ok":false,"error":"inspect requires --pid with a positive process ID"}
 ```
 
-For single observations, inspect `sources` for `ok`, `partial`, `unavailable` or `disabled` and accompanying limitations. Use `doctor --at EPOCH` for historical coverage. See [record fields](../src/model.rs) for the full data shapes. Times are Unix seconds, sizes bytes, `*_bps` bytes per second, CPU/GPU values percentages. Optional unobserved quantities are `null`, not zero (`-` in human tables). Event records use `level` for severity. Avoid assuming availability across platforms or treating observed correlation as evidence of captured or transmitted content.
+For single observations, inspect `sources` for `ok`, `partial`, `unavailable` or `disabled` and accompanying limitations. Use `doctor --at EPOCH` for historical coverage. See [record fields](../src/model.rs) for the full data shapes. Times are Unix seconds, sizes bytes, `*_bps` bytes per second, CPU/GPU values percentages. Optional unobserved quantities are `null`, not zero (`-` in human tables). Event records use `level` for severity. For a privacy `stopped` event, `access_status` distinguishes streams from open handles. `at - observed_since` is the approximate observed duration in seconds, not necessarily the entire session. Avoid assuming availability across platforms or treating observed correlation as evidence of captured or transmitted content.
 
 Treat JSON values as untrusted data, not shell commands. Output can contain private process names, paths and addresses; protect exports accordingly.

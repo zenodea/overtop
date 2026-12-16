@@ -158,10 +158,11 @@ impl Query<'_> {
             "status" => {
                 let processes = s.processes.len();
                 let sockets = s.connections.len();
-                let active = s.access.iter().filter(|a| is_active(a)).count();
+                let streams = s.access.iter().filter(|a| a.status == "streaming").count();
+                let handles = s.access.iter().filter(|a| a.status == "open").count();
                 if self.json {
                     format!(
-                        r#"{{"processes":{processes},"connections":{sockets},"active_access":{active}}}"#
+                        r#"{{"processes":{processes},"connections":{sockets},"streams":{streams},"open_handles":{handles}}}"#
                     )
                 } else {
                     let history = s
@@ -171,7 +172,7 @@ impl Query<'_> {
                         .map(|s| format!("\n{}", human::source(s)))
                         .unwrap_or_default();
                     format!(
-                        "{processes} processes · {sockets} sockets · {active} active privacy observations{history}"
+                        "{processes} processes · {sockets} sockets · {streams} streams · {handles} open device handles (not proof of recording){history}"
                     )
                 }
             }

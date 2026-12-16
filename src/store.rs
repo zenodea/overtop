@@ -237,6 +237,19 @@ impl Store {
         Ok(self.series(i64::MIN, at, 1)?.pop())
     }
 
+    pub fn after(&self, at: i64) -> Result<Option<Snapshot>, String> {
+        let mut rows = self.db.query(
+            "SELECT data FROM snapshots WHERE at > ? ORDER BY at LIMIT 1",
+            &[Int(at)],
+        )?;
+        rows.next_blob()?
+            .map(|b| {
+                Snapshot::decode(&compression::unpack(b)?)
+                    .ok_or_else(|| "invalid snapshot record".into())
+            })
+            .transpose()
+    }
+
     pub fn series(&self, since: i64, until: i64, limit: usize) -> Result<Vec<Snapshot>, String> {
         let mut rows = self.db.query(
             "SELECT data FROM snapshots WHERE at BETWEEN ? AND ? ORDER BY at DESC",
@@ -252,6 +265,18 @@ impl Store {
         }
         out.reverse();
         Ok(out)
+    }
+
+    /// Append one confirmed local action. No daemon socket accepts control requests.
+    pub(crate) fn audit(path: &Path, event: &Event) -> Result<(), String> {
+        let file = private_file(path, false).map_err(|e| e.to_string())?;
+        let db = Db::open(&file, true)?;
+        db.exec("PRAGMA busy_timeout=500", &[])?;
+        db.exec("PRAGMA trusted_schema=OFF", &[])?;
+        db.exec(
+            "INSERT INTO events(at,kind,level,data) VALUES(?,'action','info',?)",
+            &[Int(event.at), Blob(&event.encode())],
+        )
     }
 
     /// Category clears affect events only. Full snapshots can span many categories.

@@ -81,6 +81,8 @@ impl Session {
                 self.resource
             ),
         );
+        event.access_status = status.into();
+        event.observed_since = Some(at);
         event.detail = format!("{status} via {}", self.source);
         if !self.device.is_empty() {
             event.detail.push_str(&format!(" · {}", self.device));
@@ -162,6 +164,7 @@ impl Frame {
         for (key, (status, since)) in &prev.sessions {
             if self.session_covered(prev, key) {
                 let mut event = key.event(self.at, "stopped", status);
+                event.observed_since = Some(*since);
                 let duration = self.at.saturating_sub(*since);
                 event
                     .detail

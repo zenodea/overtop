@@ -105,6 +105,11 @@ fn wal_readonly_and_filters() {
             .is_empty()
     );
     assert!(reader.events(10, 11, "", "", 0).unwrap().is_empty());
+    assert_eq!(reader.after(10).unwrap(), Some(snapshot(11)));
+    assert!(reader.after(11).unwrap().is_none());
+    let audit = Event::new(12, "action", "pause", "Test action");
+    Store::audit(&path, &audit).unwrap();
+    assert_eq!(reader.events(0, 12, "action", "", 1).unwrap(), vec![audit]);
     drop(reader);
     drop(writer);
     assert_eq!(
