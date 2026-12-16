@@ -246,18 +246,19 @@ impl World {
         });
     }
     fn jot(&mut self, mut note: Note) {
-        if let Some(last) = self.notes.front()
-            && (&last.app, &last.text) == (&note.app, &note.text)
-        {
-            note.times += last.times;
-            self.notes.pop_front();
+        // What keeps happening within the hour stays one line, with a count.
+        let recent = |n: &&Note| note.stamp - n.stamp < 3600;
+        let again = (self.notes.iter().take_while(recent))
+            .position(|n| (&n.app, &n.text) == (&note.app, &note.text));
+        if let Some(old) = again.and_then(|i| self.notes.remove(i)) {
+            note.times += old.times;
         }
         self.notes.push_front(note);
         self.notes.truncate(200);
     }
     /// A dismissed finding leaves the activity list too.
     pub fn forget(&mut self, e: &Event) {
-        let same = |n: &Note| n.stamp == e.at && n.app == e.app && e.title.ends_with(&n.text);
+        let same = |n: &Note| n.app == e.app && e.title.ends_with(&n.text);
         self.notes.retain(|n| !same(n));
     }
     /// Findings, log lines and gaps come from the collectors. Apps, connections and devices are

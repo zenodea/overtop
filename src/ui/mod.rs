@@ -680,13 +680,13 @@ impl App {
             }
             Char('d') if (self.page, self.tab) == (HISTORY, 1) => {
                 if let Some(row) = self.current()
-                    && let Some(e) = self.update.events.iter().find(|e| {
-                        e.kind == "detection" && Some(e.at) == row.at && e.title == row.cells[3]
-                    })
+                    && let Subject::Event(index) = row.subject
+                    && let Some(e) = self.update.events.get(index).cloned()
                 {
-                    let e = e.clone();
                     self.view.live.forget(&e);
-                    self.dismissed.push(e);
+                    let all = self.update.events.iter();
+                    let same = all.filter(|o| o.kind == e.kind && o.title == e.title);
+                    self.dismissed.extend(same.cloned());
                     self.ready = None;
                     self.message = "Dismissed here · still in the saved history".into();
                 }

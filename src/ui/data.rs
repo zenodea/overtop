@@ -245,12 +245,18 @@ impl Table {
             if (!kind.is_empty() && e.kind != kind) || hidden.contains(e) {
                 continue;
             }
+            // The same finding again is one line, at its latest time.
+            let same = |o: &&Event| kind == "detection" && o.kind == kind && o.title == e.title;
+            if events[..index].iter().any(|o| same(&o)) {
+                continue;
+            }
+            let times = events[index..].iter().filter(same).count();
             let r = self.add(
                 vec![
                     clock(e.at),
                     e.kind.clone(),
                     e.level.clone(),
-                    e.title.clone(),
+                    counted(&e.title, times.max(1)),
                     e.app.clone(),
                 ],
                 color(&e.level),

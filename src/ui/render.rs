@@ -392,6 +392,7 @@ impl App {
         let findings = self.update.events.iter().any(|e| {
             e.kind == "detection"
                 && matches!(e.level.as_str(), "warning" | "critical")
+                && at - e.at < 900 // old news needs no dot
                 && !self.dismissed.contains(e)
         });
         self.view.header(c, status, findings, &time);

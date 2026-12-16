@@ -386,10 +386,9 @@ fn activity_counts_repeats_and_forgets_dismissed_findings() {
     assert!(a.render(120, 40).plain().contains("×3"));
     a.change(HISTORY, 1);
     a.render(120, 40);
-    for _ in 0..3 {
-        a.handle(Key::Char('d')).unwrap();
-        a.render(120, 40);
-    }
+    assert_eq!(a.table().rows.len(), 1);
+    a.handle(Key::Char('d')).unwrap();
+    a.render(120, 40);
     assert!(a.table().rows.is_empty());
     a.change(0, 0);
     assert!(!a.render(120, 40).plain().contains("wlan0"));

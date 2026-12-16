@@ -6,16 +6,20 @@ use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
 
 const MIB: f64 = 1_048_576.0;
+/// How many seconds a load has to last before it is worth a word.
+const LASTING: i64 = 10;
 
 #[derive(Default)]
 struct Baseline {
     count: u32,
     mean: f64,
     variance: f64,
+    over: Option<(&'static str, i64)>, // what it has been beyond, and since when
 }
 
 impl Baseline {
-    // Exponential moving statistics: compare against the previous samples, then learn.
+    // Exponential moving statistics: compare against the previous samples, then learn. A value
+    // beyond them teaches nothing until it has lasted; then it is the new normal.
     fn check(
         &mut self,
         value: Option<f64>,
@@ -33,11 +37,6 @@ impl Baseline {
         let delta = value - old;
         let spike =
             self.count >= 10 && delta > (4. * self.variance.sqrt()).max(if cpu { 40. } else { 1. });
-        let weight = if self.count == 0 { 1. } else { 0.1 };
-        self.mean += weight * delta;
-        self.variance = (1. - weight) * (self.variance + weight * delta * delta);
-        self.count = self.count.saturating_add(1);
-
         let (metric, unit) = if cpu {
             ("CPU", "%")
         } else {
@@ -48,11 +47,29 @@ impl Baseline {
         } else if spike {
             (
                 "anomaly",
-                format!("recent mean {old:.2}{unit}; >4 standard deviations above baseline"),
+                format!(
+                    "recent mean {old:.2}{unit}; >4 standard deviations above baseline for {LASTING} s"
+                ),
             )
         } else {
+            self.over = None;
+            self.learn(value);
             return None;
         };
+        let since = match self.over {
+            Some((was, since)) if was == action => since,
+            _ => at,
+        };
+        self.over = Some((action, since));
+        if action == "threshold" {
+            self.learn(value);
+        }
+        if at - since < LASTING {
+            return None;
+        }
+        if action == "anomaly" {
+            *self = Self::default();
+        }
         let mut event = who.event(
             at,
             "detection",
@@ -62,6 +79,14 @@ impl Baseline {
         );
         event.detail = format!("{label}: {value:.2}{unit}; {reason}");
         Some(event)
+    }
+
+    fn learn(&mut self, value: f64) {
+        let delta = value - self.mean;
+        let weight = if self.count == 0 { 1. } else { 0.1 };
+        self.mean += weight * delta;
+        self.variance = (1. - weight) * (self.variance + weight * delta * delta);
+        self.count = self.count.saturating_add(1);
     }
 }
 
@@ -301,6 +326,25 @@ impl Rules {
         }
         // Require five quiet minutes before repeating the same alert, even across restarts.
         self.recent.retain(|_, last| at.abs_diff(*last) < 300);
+        // The whole machine is busy because an app is: the app is the news.
+        let told: Vec<_> = (self.recent.iter())
+            .filter(|((action, app, _), last)| {
+                action == "anomaly" && !app.is_empty() && at.abs_diff(**last) < 60
+            })
+            .map(|((_, _, what), _)| what.clone())
+            .chain(
+                (alerts.iter())
+                    .filter(|e| e.action == "anomaly" && !e.app.is_empty())
+                    .map(|e| e.resource.clone()),
+            )
+            .collect();
+        alerts.retain(|e| {
+            let known = || {
+                told.iter()
+                    .any(|what| e.resource.starts_with(what.as_str()))
+            };
+            e.action != "anomaly" || !e.app.is_empty() || !known()
+        });
         let before = events.len();
         for mut event in alerts {
             if self.recent.insert(identity(&event), at).is_some() {

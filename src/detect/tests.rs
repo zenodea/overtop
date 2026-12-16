@@ -171,22 +171,41 @@ fn rolling_anomalies_require_history_and_thresholds_do_not_repeat() {
     s.access.clear();
     s.processes[0].cpu = Some(1.0);
     s.processes[0].tx_bps = Some(0);
+    s.interfaces = vec![Interface {
+        name: "wlan0".into(),
+        tx_bps: Some(0),
+        ..Interface::default()
+    }];
     for _ in 0..10 {
         assert!(tick(&mut engine, &mut s).is_empty());
         s.at += 2;
     }
+    // A short burst is not worth a word, and is not learned from either.
+    let quiet = |engine: &mut Engine, s: &mut Snapshot, n| {
+        for _ in 0..n {
+            assert!(tick(engine, s).is_empty());
+            s.at += 2;
+        }
+    };
+    s.processes[0].cpu = Some(80.0);
+    quiet(&mut engine, &mut s, 4);
+    s.processes[0].cpu = Some(1.0);
+    quiet(&mut engine, &mut s, 1);
+    // The card carries what the app sends, so only the app is named.
     s.processes[0].cpu = Some(80.0);
     s.processes[0].tx_bps = Some(3 << 20);
+    s.interfaces[0].tx_bps = Some(3 << 20);
+    quiet(&mut engine, &mut s, 5);
     let events = tick(&mut engine, &mut s);
     assert_eq!(events.len(), 2);
-    assert!(
-        events
-            .iter()
-            .all(|e| e.action == "anomaly" && e.detail.contains("recent mean"))
-    );
+    for e in &events {
+        assert!(e.action == "anomaly" && e.app == "Meeting");
+        assert!(e.detail.contains("recent mean"));
+    }
     s.hardware.cpu = Some(95.0);
     s.processes[0].tx_bps = Some(12 << 20);
     s.at += 2;
+    quiet(&mut engine, &mut s, 5);
     let events = tick(&mut engine, &mut s);
     assert_eq!(events.len(), 2);
     assert!(
