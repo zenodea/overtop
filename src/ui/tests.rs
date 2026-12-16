@@ -27,6 +27,7 @@ fn sample(at: i64) -> Update {
             pid: 202,
             ppid: 200,
             name: "Studio".into(),
+            ram: 1 << 20,
             ..Default::default()
         },
     ];
@@ -58,49 +59,235 @@ fn sample(at: i64) -> Update {
     }
 }
 
-#[test]
-fn overview() {
-    let mut a = App::new(sample(1_800_000_000));
-    let plain = a.render(112, 30).plain();
-    assert!(plain.contains("streaming · Studio"));
-    assert!(plain.contains("5s ago · Studio"));
-    assert!(plain.contains("unavailable"));
-    assert!(!plain.contains("Idle"));
-    assert!(plain.contains("SESSION ONLY"));
+/// A busy machine: long names, odd characters, many of everything, and things that end.
+fn crowd(at: i64, round: usize) -> Update {
+    let mut u = sample(at);
+    let s = &mut u.snapshot;
+    s.hardware.cores = (0..32).map(|i| i as f64 * 3.2).collect();
+    s.hardware.sensors = (0..9)
+        .flat_map(|i| (0..4).map(move |j| (i, j)))
+        .map(|(i, j)| Metric {
+            name: format!("chip{i} · Core {j}"),
+            value: format!("{}.0 °C", 30 + i * 8 + j + round % 3),
+        })
+        .collect();
+    for i in 0..120u32 {
+        s.processes.push(Process {
+            pid: 1000 + i,
+            ppid: 1,
+            start: 5,
+            name: format!("応用プログラム-with-a-long-name-{i}"),
+            exe: format!("/opt/app-{i}/bin/app-{i}"),
+            cpu: Some(f64::from(i * 7 % 100) + round as f64),
+            ram: u64::from(i + 1) << 26,
+            gpu: Some(f64::from(i)),
+            rx_bps: Some(u64::from(i) << 14),
+            tx_bps: Some(u64::from(i) << 12),
+            user: "someone-with-a-name".into(),
+            ..Default::default()
+        });
+        if !(i as usize + round).is_multiple_of(3) {
+            s.connections.push(Connection {
+                protocol: "TCP".into(),
+                local: format!("[2001:db8:ffff:ffff:ffff:ffff:ffff:1]:{}", 2000 + i),
+                remote: format!("[2001:db8:aaaa:bbbb:cccc:dddd:eeee:{i}]:443"),
+                state: if i % 2 == 0 { "ESTABLISHED" } else { "LISTEN" }.into(),
+                app: format!("応用プログラム-with-a-long-name-{i}"),
+                pid: Some(1000 + i),
+                rx_bps: Some(u64::MAX >> 20),
+                tx_bps: Some(0),
+                since: at - 3,
+            });
+        }
+    }
+    for (i, name) in world::SENSES.iter().enumerate() {
+        s.source(
+            name,
+            ["ok", "partial", "unavailable", "disabled"][i % 4],
+            "Detail",
+        );
+        if (i + round).is_multiple_of(2) {
+            s.access.push(Access {
+                resource: name.to_string(),
+                app: "応用プログラム-with-a-long-name-1".into(),
+                pid: Some(1001),
+                status: "open".into(),
+                since: at - 5,
+                ..Default::default()
+            });
+        }
+    }
+    for name in [
+        "Hardware",
+        "Processes",
+        "GPU",
+        "PipeWire",
+        "/proc/*/fd",
+        "Sockets",
+        "Power",
+    ] {
+        s.source(
+            name,
+            "partial",
+            "A long explanation of what can and cannot be seen here",
+        );
+    }
+    for i in 0..40 {
+        let level = ["info", "warning", "critical"][i % 3];
+        u.events.push(Event {
+            level: level.into(),
+            ..Event::new(
+                at - i as i64,
+                "detection",
+                "found",
+                "Upload anomaly · 応用プログラム",
+            )
+        });
+    }
+    u
 }
 
 #[test]
-fn navigate_all_views_and_resize() {
-    let mut a = App::new(sample(now()));
-    for i in 0..PAGES.len() {
-        a.handle(Key::Char((b'1' + i as u8) as char)).unwrap();
-        for tab in 0..tabs(i).len() {
-            assert_eq!((a.page, a.tab), (i, tab));
-            for (w, h) in [
-                (0, 0),
-                (51, 10),
-                (52, 13),
-                (64, 19),
-                (78, 20),
-                (80, 24),
-                (112, 32),
-            ] {
-                a.render(w, h);
+fn every_page_fits_every_window_in_every_mode() {
+    let at = 1_800_000_000;
+    let empty = || Update {
+        snapshot: Snapshot::default(),
+        events: vec![],
+        persistent: true,
+        cfg: Settings::default(),
+    };
+    for full in [false, true] {
+        let mut a = App::new(if full { crowd(at, 0) } else { empty() }, 0.);
+        for i in 1..5 {
+            let mut next = if full {
+                crowd(at + i, i as usize)
+            } else {
+                empty()
+            };
+            next.snapshot.at = at + i;
+            (a.view.tick, a.view.live.now) = (i as f64, i as f64);
+            a.accept(next);
+        }
+        for mode in 0..3 {
+            match mode {
+                1 => drop(a.handle(Key::Char(' ')).unwrap()),
+                2 => a.jump(at + 3).unwrap(),
+                _ => (),
             }
-            if i != 8 {
-                a.inspect().unwrap();
-                a.render(64, 19);
-                a.handle(Key::Esc).unwrap();
+            for (page, name) in PAGES.iter().enumerate() {
+                for tab in 0..tabs(page).len() {
+                    a.change(page, tab);
+                    for (w, h) in [
+                        (0, 0),
+                        (1, 1),
+                        (23, 5),
+                        (24, 6),
+                        (28, 5),
+                        (52, 13),
+                        (79, 60),
+                        (200, 23),
+                        (80, 24),
+                        (81, 33),
+                        (99, 27),
+                        (109, 41),
+                        (110, 24),
+                        (150, 42),
+                        (237, 70),
+                    ] {
+                        a.width = w;
+                        let view = a.render(w, h).plain();
+                        if w >= 80 && h >= 24 {
+                            assert!(view.contains(name), "{name} {w}x{h}");
+                        }
+                        for key in [Key::Ctrl('d'), Key::Enter, Key::Char('l'), Key::Char('j')] {
+                            let _ = a.handle(key);
+                            a.render(w, h);
+                            if a.dialog.take().is_some() || a.prompt.take().is_some() {
+                                break;
+                            }
+                        }
+                        a.change(page, tab);
+                    }
+                }
             }
-            a.handle(Key::Tab).unwrap();
         }
     }
 }
 
 #[test]
+fn overview() {
+    let mut a = App::new(sample(1_800_000_000), 0.);
+    let plain = a.render(112, 30).plain();
+    assert!(plain.contains("Studio · microphone"));
+    assert!(plain.contains("Studio (2)"));
+    assert!(plain.contains("can't see")); // the camera, which has no source
+    assert!(a.render(112, 40).plain().contains("Studio Screen stream"));
+    for text in ["recording", "live"] {
+        assert!(!plain.contains(text)); // the microphone is the news
+    }
+    let small = a.render(60, 40).plain();
+    assert!(small.contains("60 / 80") && small.contains("40 ✓"));
+}
+
+#[test]
+fn keys_reach_every_page_and_section() {
+    let mut a = App::new(sample(now()), 0.);
+    for (i, page) in PAGES.iter().enumerate() {
+        a.handle(Key::Char((b'1' + i as u8) as char)).unwrap();
+        assert!(a.render(150, 40).plain().contains(page));
+        for tab in 0..tabs(i).len() {
+            assert_eq!((a.page, a.tab), (i, tab));
+            if i > LIVE && i != SETTINGS && !a.table().rows.is_empty() {
+                a.handle(Key::Enter).unwrap();
+                assert!(a.dialog.is_some());
+                a.render(80, 24);
+                a.handle(Key::Esc).unwrap();
+            }
+            if i >= LIVE {
+                a.handle(Key::Char('l')).unwrap();
+            }
+        }
+    }
+    a.handle(Key::Char('L')).unwrap();
+    assert_eq!(a.page, 0);
+    for (key, page) in [('g', 0), ('T', 8), ('g', 8), ('t', 0), ('c', SETTINGS)] {
+        a.handle(Key::Char(key)).unwrap();
+        assert_eq!(a.page, page);
+    }
+    assert_eq!(a.tab, 2);
+}
+
+#[test]
+fn activity_counts_repeats_and_forgets_dismissed_findings() {
+    let mut u = sample(1_800_000_000);
+    for i in 0..3 {
+        u.events.push(Event {
+            level: "warning".into(),
+            ..Event::new(
+                1_799_999_990 + i,
+                "detection",
+                "found",
+                "Upload anomaly · wlan0",
+            )
+        });
+    }
+    let mut a = App::new(u, 0.);
+    assert!(a.render(120, 40).plain().contains("×3"));
+    a.change(HISTORY, 1);
+    a.render(120, 40);
+    for _ in 0..3 {
+        a.handle(Key::Char('d')).unwrap();
+        a.render(120, 40);
+    }
+    assert!(a.table().rows.is_empty());
+    a.change(0, 0);
+    assert!(!a.render(120, 40).plain().contains("wlan0"));
+}
+
+#[test]
 fn time_travel_is_read_only_and_back_live_recovers() {
     let at = now();
-    let mut a = App::new(sample(at - 30));
+    let mut a = App::new(sample(at - 30), 0.);
     a.accept(sample(at - 20));
     a.accept(sample(at - 10));
     a.jump(at - 25).unwrap();
@@ -109,7 +296,8 @@ fn time_travel_is_read_only_and_back_live_recovers() {
     a.handle(Key::Right).unwrap();
     assert_eq!(a.update.snapshot.at, at - 20);
     assert!(a.handle(Key::Char('!')).is_err());
-    a.handle(Key::Char('L')).unwrap();
+    a.change(PROCESSES, 0);
+    a.handle(Key::Char(' ')).unwrap();
     assert_eq!(a.update.snapshot.at, at);
     a.handle(Key::Char('!')).unwrap();
     a.input = "pause".into();
@@ -118,7 +306,7 @@ fn time_travel_is_read_only_and_back_live_recovers() {
     assert!(a.submit().is_err());
     assert_eq!(parse_time("5m", at).unwrap(), at - 300);
     assert!(parse_time("-1s", at).is_err());
-    assert_eq!(timestamp(1_709_164_800), "2024-02-29 00:00:00 UTC");
+    assert_eq!(timestamp(1_709_164_800), "2024-02-29 00:00:00");
 }
 
 #[test]
@@ -132,8 +320,8 @@ fn stream_time_excludes_handles_and_counts_overlapping_intervals_once() {
         e.observed_since = Some(at - offset);
         update.events.push(e);
     }
-    let mut a = App::new(update);
-    a.change(2, 0);
+    let mut a = App::new(update, 0.);
+    a.change(TABLES, 5);
     a.inspect().unwrap();
     assert!(
         a.render(112, 32)
@@ -148,20 +336,19 @@ fn stream_time_excludes_handles_and_counts_overlapping_intervals_once() {
 }
 
 #[test]
-fn reported_name_explained_in_both_live_and_saved_views() {
+fn reported_names_are_marked_in_both_live_and_saved_views() {
     let mut u = sample(1800000000);
     u.snapshot.access[0].app = "Zen (reported)".into();
     u.snapshot.access[0].pid = None;
     u.snapshot.access[0].resource = "Screen".into();
     u.events[0].app = "Zen (reported)".into();
-    let mut a = App::new(u);
-    for tab in [0, 1] {
-        a.change(2, tab);
+    let mut a = App::new(u, 0.);
+    for (page, tab) in [(TABLES, 5), (HISTORY, 2)] {
+        a.change(page, tab);
         a.query = "Zen".into();
         a.inspect().unwrap();
         let view = a.render(110, 34).plain();
-        assert!(view.contains("PipeWire supplied the app name"));
-        assert!(view.contains("saved or sent"));
+        assert!(view.contains("Reported by the app · not verified"));
     }
 }
 
@@ -181,15 +368,15 @@ fn connection_tracks_the_socket_not_row_position() {
         since: at - 127,
     };
     u.snapshot.connections.push(socket.clone());
-    let mut a = App::new(u);
-    a.change(3, 0);
+    let mut a = App::new(u, 0.);
+    a.change(TABLES, 0);
     a.inspect().unwrap();
     let first = a.render(112, 27).plain();
     for text in [
-        "NETWORK / CONNECTION",
+        "Network / Connection",
         "rex  ·  PID 202",
-        "LOCAL",
-        "REMOTE",
+        "Local",
+        "Remote",
         "↓ Download",
         "↑ Upload",
         "None observed",
@@ -208,9 +395,9 @@ fn connection_tracks_the_socket_not_row_position() {
     ];
     a.accept(next);
     assert!(a.render(86, 25).plain().contains("8.0K/s"));
-    a.render(52, 13);
+    a.render(80, 24);
     a.handle(Key::End).unwrap();
-    assert!(a.render(52, 13).plain().contains("Device access"));
+    assert!(a.render(80, 24).plain().contains("Device access"));
     let mut reused = sample(at + 4);
     reused.snapshot.processes[1].start = at + 3;
     reused.snapshot.connections.push(socket);
@@ -250,12 +437,11 @@ fn input_handles_group_only_for_the_same_process_and_keep_each_path() {
             )
         });
     }
-    let mut a = App::new(update);
-    let overview = a.render(124, 36).plain();
-    assert!(overview.contains("open · Hyprland ×2 +3"));
-    assert!(overview.contains("Input ×2 · observed"));
+    let mut a = App::new(update, 0.);
+    let view = a.render(124, 36).plain();
+    assert!(view.contains("Hyprland Input device") && view.contains("×2"));
     assert_eq!(access_for(&a.update.snapshot, 202), "Input ×2");
-    a.change(2, 0);
+    a.change(TABLES, 5);
     assert_eq!(
         a.table()
             .rows
@@ -271,29 +457,29 @@ fn input_handles_group_only_for_the_same_process_and_keep_each_path() {
     let dialog = a.render(110, 34).plain();
     assert!(dialog.contains("/dev/input/event0") && dialog.contains("/dev/input/event1"));
     assert!(!dialog.contains("/dev/input/event2"));
-    assert!(dialog.contains("does not show whether"));
-    a.change(2, 1);
+    a.change(HISTORY, 2);
     assert_eq!(a.table().rows.len(), 3);
 }
 
 #[test]
 fn process_shortcuts_and_clicks_sort_reverse_and_scope_text_filters() {
     use Key::*;
-    let mut a = App::new(sample(1_800_000_000));
-    a.change(1, 0);
+    let mut a = App::new(sample(1_800_000_000), 0.);
+    a.change(PROCESSES, 0);
+    a.width = 124;
     a.update.snapshot.processes[1].user = "200".into();
     let view = a.render(124, 36).plain();
-    let header = view.lines().nth(6).unwrap();
+    let header = view.lines().nth(3).unwrap();
     let x = crate::terminal::width(header.split_once("PID").unwrap().0);
-    a.handle(Click(x, 7)).unwrap();
+    a.handle(Click(x, 4)).unwrap();
     assert_eq!(a.sort, 2);
-    a.handle(Click(x, 6)).unwrap();
+    a.handle(Click(x, 3)).unwrap();
     assert_eq!(a.table().sort, Some((1, false)));
-    a.handle(Char('i')).unwrap();
+    a.handle(Char('I')).unwrap();
     assert_eq!(a.current().unwrap().pid, Some(202));
     for key in [
         Char('f'),
-        Click(x, 6),
+        Click(x, 3),
         Char('2'),
         Char('0'),
         Char('0'),
@@ -303,11 +489,11 @@ fn process_shortcuts_and_clicks_sort_reverse_and_scope_text_filters() {
     }
     assert_eq!(a.table().rows.len(), 1);
     assert_eq!(a.current().unwrap().pid, Some(200));
-    assert!(a.render(124, 36).plain().contains("Filter PID: 200"));
+    assert!(a.render(124, 36).plain().contains("200"));
     for key in [
         Esc,
         Char('f'),
-        Char('r'),
+        Char('e'),
         Char('2'),
         Char('0'),
         Char('0'),
@@ -316,9 +502,9 @@ fn process_shortcuts_and_clicks_sort_reverse_and_scope_text_filters() {
         a.handle(key).unwrap();
     }
     assert_eq!(a.current().unwrap().pid, Some(202));
-    a.handle(Tab).unwrap();
+    a.handle(Char('l')).unwrap();
     assert!(a.filter_column.is_none() && a.query.is_empty());
-    a.change(1, 2);
+    a.change(PROCESSES, 2);
     a.handle(Char('s')).unwrap();
     assert!(a.table().sort.is_none());
 }
@@ -326,24 +512,24 @@ fn process_shortcuts_and_clicks_sort_reverse_and_scope_text_filters() {
 #[test]
 fn timeline_is_modal_and_expired_frames_never_fall_back_to_other_samples() {
     use Key::*;
-    let mut a = App::new(sample(123));
+    let mut a = App::new(sample(123), 0.);
     a.accept(sample(234));
     a.handle(Char('t')).unwrap();
     a.handle(Left).unwrap();
-    assert!(a.render(52, 13).plain().contains("TIMELINE"));
+    assert!(a.render(80, 24).plain().contains("Timeline"));
     a.handle(Char('!')).unwrap();
     assert!(a.prompt.is_none());
     a.frames.pop_front();
     assert!(a.handle(Enter).unwrap_err().contains("expired"));
     assert!(a.mode == Mode::Live && a.update.snapshot.at == 234);
-    a.handle(Char('T')).unwrap();
+    a.handle(Char(':')).unwrap();
     assert!(matches!(a.prompt, Some(Prompt::Time)));
 }
 
 #[test]
 fn app_groups_have_no_process_controls() {
-    let mut app = App::new(sample(now()));
-    app.change(1, 1);
+    let mut app = App::new(sample(now()), 0.);
+    app.change(PROCESSES, 1);
     let table = app.table();
     assert_eq!(table.rows.len(), 1);
     assert_eq!(table.rows[0].cells[1], "2");

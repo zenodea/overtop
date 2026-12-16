@@ -47,6 +47,11 @@ pub fn config_path() -> PathBuf {
     directory(false).join("config.conf")
 }
 
+/// Optional colours for the dashboard, followed while it runs.
+pub fn theme_path() -> PathBuf {
+    directory(false).join("theme.json")
+}
+
 pub fn template(cfg: &Settings) -> String {
     let Settings {
         interval,

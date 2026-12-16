@@ -1,12 +1,17 @@
 //! Cell-based ANSI terminal. Only this module emits escape sequences; all text is untrusted.
+mod color;
 mod input;
 mod unix;
 
+pub use color::{Color, Ink, Palette, mix, palette, rich};
 pub use input::Key;
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
+/// What a piece of text means. The palette decides how that looks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Style {
     #[default]
@@ -18,34 +23,8 @@ pub enum Style {
     Bad,
     Blue,
     Purple,
-    Ink(u8),
     Bold,
     Selected,
-}
-
-impl Style {
-    fn ansi(self, out: &mut String, color: bool) {
-        out.push_str(match self {
-            Self::Normal => "\x1b[0m",
-            Self::Bold => "\x1b[0;1m",
-            Self::Selected if !color => "\x1b[0;7m",
-            Self::Accent | Self::Bad | Self::Warn if !color => "\x1b[0;1m",
-            Self::Dim if !color => "\x1b[0;2m",
-            _ if !color => "\x1b[0m",
-            Self::Dim => "\x1b[0;38;5;245m",
-            Self::Accent => "\x1b[0;1;38;5;80m",
-            Self::Good => "\x1b[0;38;5;114m",
-            Self::Warn => "\x1b[0;38;5;221m",
-            Self::Bad => "\x1b[0;38;5;210m",
-            Self::Blue => "\x1b[0;38;5;111m",
-            Self::Purple => "\x1b[0;38;5;141m",
-            Self::Ink(n) => {
-                let _ = write!(out, "\x1b[0;38;5;{n}m");
-                return;
-            }
-            Self::Selected => "\x1b[0;1;38;5;231;48;5;23m",
-        });
-    }
 }
 
 // Keep measuring, clipping and painting on the same glyph boundaries. Replace controls
@@ -151,18 +130,20 @@ pub(crate) fn wrap(text: &str, cols: usize) -> Vec<String> {
 struct Cell {
     start: usize,
     len: usize,
-    style: Style,
+    ink: Ink,
 }
 const BLANK: Cell = Cell {
     start: 0,
     len: 1,
-    style: Style::Normal,
+    ink: Ink::PLAIN,
 };
 
 #[derive(Clone)]
 pub struct Canvas {
-    w: usize,
-    h: usize,
+    pub w: usize,
+    pub h: usize,
+    /// Nothing paints at or below this row.
+    pub floor: usize,
     cells: Vec<Cell>,
     text: String,
 }
@@ -172,15 +153,18 @@ impl Canvas {
         Self {
             w,
             h,
+            floor: h,
             cells: vec![BLANK; w * h],
             text: " ".into(),
         }
     }
 
-    pub fn put(&mut self, mut x: usize, y: usize, text: &str, style: Style) {
-        if y >= self.h || x >= self.w {
-            return;
+    /// Returns the column after the text.
+    pub fn put(&mut self, mut x: usize, y: usize, text: &str, ink: impl Into<Ink>) -> usize {
+        if y >= self.h.min(self.floor) || x >= self.w {
+            return x;
         }
+        let ink = ink.into();
         let row = &mut self.cells[y * self.w..(y + 1) * self.w];
         for (glyph, cols) in glyphs(text) {
             if cols > self.w - x {
@@ -193,25 +177,79 @@ impl Canvas {
             if x + cols < self.w && row[x + cols].len == 0 {
                 row[x + cols] = BLANK;
             }
+            let ink = Ink {
+                bg: ink.bg.or(row[x].ink.bg),
+                ..ink
+            };
             row[x] = Cell {
                 start: self.text.len(),
                 len: glyph.len(),
-                style,
+                ink,
             };
             self.text.push_str(glyph);
             if cols == 2 {
-                row[x + 1] = Cell { len: 0, ..BLANK };
+                row[x + 1] = Cell { len: 0, ..row[x] };
             }
             x += cols;
+            if x == self.w {
+                break;
+            }
+        }
+        x
+    }
+    pub fn ink(&mut self, x: usize, y: usize, text: &str, fg: Color, bold: bool) -> usize {
+        self.put(x, y, text, Ink { bold, ..fg.into() })
+    }
+    pub fn bold(&mut self, x: usize, y: usize, text: &str, fg: Color) -> usize {
+        self.ink(x, y, text, fg, true)
+    }
+    /// At most `n` columns, ending in an ellipsis if that cuts something off.
+    pub fn fit(
+        &mut self,
+        x: usize,
+        y: usize,
+        n: usize,
+        text: &str,
+        fg: Color,
+        bold: bool,
+    ) -> usize {
+        if width(text) <= n {
+            self.ink(x, y, text, fg, bold)
+        } else if n == 0 {
+            x
+        } else {
+            self.ink(x, y, &format!("{}…", clip(text, n - 1)), fg, bold)
+        }
+    }
+    pub fn right(&mut self, end: usize, y: usize, text: &str, fg: Color) {
+        self.put(end.saturating_sub(width(text)), y, text, fg);
+    }
+    /// Paint a background behind whatever is, or will be, there.
+    pub fn fill(&mut self, x: usize, y: usize, n: usize, bg: Color) {
+        if y < self.h.min(self.floor) && bg.slot != color::BG && !bg.weak {
+            let row = &mut self.cells[y * self.w..(y + 1) * self.w];
+            for cell in &mut row[x.min(self.w)..(x + n).min(self.w)] {
+                cell.ink.bg = Some(bg);
+            }
+        }
+    }
+    pub fn clear(&mut self, x: usize, y: usize, n: usize) {
+        if y < self.h.min(self.floor) {
+            self.put(x, y, &" ".repeat(n), Ink::PLAIN);
+            let row = &mut self.cells[y * self.w..(y + 1) * self.w];
+            for cell in &mut row[x.min(self.w)..(x + n).min(self.w)] {
+                cell.ink = Ink::PLAIN;
+            }
         }
     }
 
     pub(crate) fn dim(&mut self) {
         for cell in &mut self.cells {
-            cell.style = if cell.len == 0 || &self.text[cell.start..cell.start + cell.len] == " " {
-                Style::Normal
+            let blank = cell.len == 0 || &self.text[cell.start..cell.start + cell.len] == " ";
+            cell.ink = if blank {
+                Ink::PLAIN
             } else {
-                Style::Dim
+                palette().faint.into()
             };
         }
     }
@@ -240,7 +278,7 @@ impl Canvas {
             out.push_str("\x1b[0m\x1b[2J");
         }
         let mut cursor = None;
-        let mut style = Style::Normal;
+        let mut pen = Ink::PLAIN;
         for (i, &cell) in self.cells.iter().enumerate() {
             if cell.len == 0 {
                 continue;
@@ -248,28 +286,64 @@ impl Canvas {
             let glyph = self.glyph(cell);
             let (prev, text) = if let Some(canvas) = old {
                 let prev = canvas.cells[i];
-                (prev.style, canvas.glyph(prev))
+                (prev.ink, canvas.glyph(prev))
             } else {
-                (Style::Normal, " ")
+                (Ink::PLAIN, " ")
             };
-            if cell.style == prev && glyph == text {
+            if cell.ink == prev && glyph == text {
                 continue;
             }
             if cursor != Some(i) || i % self.w == 0 {
                 let _ = write!(out, "\x1b[{};{}H", i / self.w + 1, i % self.w + 1);
             }
-            if style != cell.style {
-                style = cell.style;
-                style.ansi(&mut out, color);
+            if pen != cell.ink {
+                pen = cell.ink;
+                pen.ansi(&mut out, glyph, color);
             }
             out.push_str(glyph);
             let wide = self.cells.get(i + 1).is_some_and(|c| c.len == 0);
             cursor = Some(i + if wide { 2 } else { 1 });
         }
-        if style != Style::Normal {
-            Style::Normal.ansi(&mut out, color);
+        if pen != Ink::PLAIN {
+            out.push_str("\x1b[0m");
         }
         out
+    }
+}
+
+impl Ink {
+    fn ansi(self, out: &mut String, glyph: &str, color: bool) {
+        fn paint(out: &mut String, c: Color, base: u8) {
+            let _ = match c.slot {
+                0..8 => write!(out, ";{}", base + c.slot),
+                8..16 => write!(out, ";{}", base + 52 + c.slot),
+                color::FG | color::BG => write!(out, ";{}", base + 9),
+                _ => write!(out, ";{};2;{};{};{}", base + 8, c.rgb.0, c.rgb.1, c.rgb.2),
+            };
+        }
+        let mut fg = self.fg;
+        // On a plain grey selection bar, words turn bright white: readable in any theme.
+        if self.bg.is_some_and(|b| b.slot == 8) && (glyph.is_ascii() || fg.slot == 8) {
+            fg.slot = 15;
+            fg.weak = false;
+        }
+        out.push_str("\x1b[0");
+        if fg.weak || (!color && fg == palette().faint) {
+            out.push_str(";2");
+        } else if self.bold {
+            out.push_str(";1");
+        }
+        if color {
+            if fg.slot != color::FG {
+                paint(out, fg, 30);
+            }
+            if let Some(bg) = self.bg {
+                paint(out, bg, 40);
+            }
+        } else if self.bg == Some(palette().select) {
+            out.push_str(";7");
+        }
+        out.push('m');
     }
 }
 
@@ -277,6 +351,15 @@ pub struct Terminal {
     input: input::Input,
     previous: Option<Canvas>,
     color: bool,
+    theme: Option<Theme>,
+}
+/// What is known about the colours, and from whom.
+struct Theme {
+    files: mpsc::Receiver<color::Files>,
+    file: color::Files,
+    told: color::Slots,
+    asked: Option<Instant>,
+    tries: u32,
 }
 
 impl Terminal {
@@ -286,9 +369,54 @@ impl Terminal {
             input: input::Input::default(),
             previous: None,
             color: false,
+            theme: None,
         };
         output("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?2004h")?;
         Ok(term)
+    }
+
+    /// Take the colours from the terminal and keep following them. `json` may override some.
+    pub fn follow_theme(&mut self, json: PathBuf) {
+        self.theme = Some(Theme {
+            files: color::watch(json),
+            file: color::Files::default(),
+            told: color::Slots::new(),
+            asked: None,
+            tries: 0,
+        });
+    }
+    /// Call once per frame. Asks every two seconds, unless the terminal turned out not to know.
+    pub fn refresh_theme(&mut self) -> io::Result<()> {
+        let Some(t) = &mut self.theme else {
+            return Ok(());
+        };
+        let mut news = false;
+        while let Ok(file) = t.files.try_recv() {
+            t.file = file;
+            news = true;
+        }
+        for (slot, rgb) in self
+            .input
+            .replies
+            .drain(..)
+            .filter_map(|r| color::reply(&r))
+        {
+            news |= t.told.insert(slot, rgb) != Some(rgb);
+        }
+        let complete = color::complete(&t.told);
+        if news {
+            let known = if complete { &t.told } else { &t.file.slots };
+            color::apply(known, &t.file.custom);
+        }
+        let due = t
+            .asked
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
+        if due && (complete || t.tries < 3) {
+            t.asked = Some(Instant::now());
+            t.tries += 1;
+            output(&color::question())?;
+        }
+        Ok(())
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -304,7 +432,8 @@ impl Terminal {
         let old = self.previous.as_ref().filter(|_| color == self.color);
         let diff = canvas.diff(old, color);
         if !diff.is_empty() {
-            output(&diff)?;
+            // A synchronized update: the terminal shows whole frames, never half of one.
+            output(&format!("\x1b[?2026h{diff}\x1b[?2026l"))?;
             self.previous = Some(canvas.clone());
             self.color = color;
         }
@@ -371,9 +500,8 @@ mod tests {
         assert_eq!(next.diff(Some(&first), true), "\x1b[2;6H2");
         next.put(0, 1, "kit", Style::Selected);
         let mono = next.diff(Some(&first), false);
-        assert!(mono.contains("\x1b[0;7mkit"));
-        assert!(!mono.contains(";5;"));
-        assert!(next.diff(Some(&first), true).contains("48;5;"));
+        assert!(mono.contains("\x1b[0;1;7mkit"));
+        assert!(next.diff(Some(&first), true).contains(";100mkit"));
         assert!(
             next.diff(Some(&Canvas::new(4, 1)), true)
                 .contains("\x1b[2J")

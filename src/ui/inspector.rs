@@ -1,7 +1,6 @@
 //! Inspectors describe the data, not terminal coordinates. The same fields stack on small screens.
 mod layout;
 use super::*;
-use crate::terminal::{clip, width, wrap};
 use render::{chart, frame, line};
 
 struct Fact(String, String, Style);
@@ -46,12 +45,12 @@ impl Dialog {
         at: i64,
     ) -> Self {
         Self {
-            kind: kind.to_uppercase(),
+            kind: kind.into(),
             title: title.into(),
             badge: badge.into(),
             tone,
             time: if at > 0 {
-                format!("Sample {} UTC", clock(at))
+                format!("Sample {}", clock(at))
             } else {
                 String::new()
             },
@@ -76,90 +75,10 @@ impl Dialog {
             .push(Block::Trend(fact(label, value, style), graph));
     }
 
-    fn attribution(&mut self, app: &str, resource: &str) {
+    fn attribution(&mut self, app: &str) {
         if app.ends_with(" (reported)") {
-            self.field(
-                "Attribution",
-                "PipeWire supplied the app name. The owning process could not be verified.",
-                Blue,
-            );
+            self.field("Attribution", "Reported by the app · not verified", Warn);
         }
-        if resource == "Screen" {
-            self.field(
-                "Screen stream",
-                "A stream alone does not show whether it was saved or sent.",
-                Normal,
-            );
-        }
-    }
-
-    pub(super) fn help() -> Self {
-        let mut d = Self::new("Overtop", "Keyboard shortcuts", "?", Accent, 0);
-        for (keys, desc) in [
-            ("1–9", "Open page"),
-            ("Tab  ← →", "Change section"),
-            ("↑ ↓  j k", "Move selection"),
-            ("Enter", "Inspect or change setting"),
-            ("Esc", "Close or clear filter"),
-            ("/", "Filter current window"),
-            (
-                "Header letter",
-                "Sort by that column · repeat to reverse. Click works too.",
-            ),
-            (
-                "f then letter",
-                "Filter just that process column · or f then click its header",
-            ),
-            ("s", "Cycle process sort"),
-            ("!", "Process action · retype the PID to confirm"),
-            ("d", "Dismiss a finding for this session"),
-            (
-                "t",
-                "Timeline · arrows, wheel or click · Enter views the sample",
-            ),
-            (
-                "T",
-                "Precise jump to event, Unix time or duration ago (5m, 1h)",
-            ),
-            ("Space", "Freeze or resume"),
-            ("← →  L", "Step through history · L returns to live"),
-            ("c", "Check monitoring coverage"),
-            ("q", "Quit the dashboard"),
-        ] {
-            d.field(keys, desc, Normal);
-        }
-        d.section("READING THE DASHBOARD");
-        d.field(
-            "Session only",
-            "No background writer. Use overtop daemon to save history.",
-            Normal,
-        );
-        d.field(
-            "Units",
-            "UTC times · — unknown · B, K, M and G use powers of 1024.",
-            Normal,
-        );
-        d.field(
-            "Graphs",
-            "Overview waves follow recent peaks, except RAM (0–100%). Meters always use 0–100%.",
-            Normal,
-        );
-        d.field(
-            "Open",
-            "Device handle, not proof of recording. Partial coverage can miss activity.",
-            Normal,
-        );
-        d.field(
-            "Overlap",
-            "Traffic during capture does not establish what was transmitted.",
-            Normal,
-        );
-        d.field(
-            "History",
-            "The dashboard shows a bounded window. Use the CLI for older records.",
-            Normal,
-        );
-        d
     }
 }
 
@@ -209,7 +128,7 @@ impl App {
         self.dialog = Some(next);
     }
 
-    fn connection_dialog(&self, c: &Connection) -> Dialog {
+    pub(super) fn connection_dialog(&self, c: &Connection) -> Dialog {
         let s = &self.update.snapshot;
         let listener = matches!(c.state.as_str(), "LISTEN" | "UNCONN");
         let app = if c.app.is_empty() {
@@ -239,7 +158,7 @@ impl App {
             d.blocks
                 .push(Block::Endpoints(c.local.clone(), c.remote.clone()));
         }
-        d.section("TRAFFIC");
+        d.section("Traffic");
         for (label, ink, value) in [
             ("↓ Download", Blue, c.rx_bps),
             ("↑ Upload", Purple, c.tx_bps),
@@ -266,7 +185,7 @@ impl App {
             );
             d.trend(label, rate(value), ink, graph);
         }
-        d.section("OBSERVATION");
+        d.section("Seen");
         d.pair(
             fact("First seen", timestamp(c.since), Normal),
             fact(
@@ -310,7 +229,7 @@ impl App {
         d
     }
 
-    fn process_dialog(&self, p: &Process) -> Dialog {
+    pub(super) fn process_dialog(&self, p: &Process) -> Dialog {
         let s = &self.update.snapshot;
         let mut d = Dialog::new("Process", &p.name, format!("PID {}", p.pid), Accent, s.at);
         d.field("Executable", &p.exe, Normal);
@@ -338,7 +257,7 @@ impl App {
                 Normal,
             ),
         );
-        d.section("RESOURCES");
+        d.section("Resources");
         let hist = |metric: fn(&Process) -> Option<f64>| {
             chart(
                 self,
@@ -367,7 +286,7 @@ impl App {
             fact("↓ Download", rate(p.rx_bps), Blue),
             fact("↑ Upload", rate(p.tx_bps), Purple),
         );
-        d.section("DEVICE ACCESS");
+        d.section("Devices");
         let mut access = s.access.iter().filter(|a| a.pid == Some(p.pid)).peekable();
         if access.peek().is_none() {
             d.field("Access", "None observed", Dim);
@@ -391,7 +310,7 @@ impl App {
             .filter(|c| c.pid == Some(p.pid))
             .peekable();
         if sockets.peek().is_some() {
-            d.section("CONNECTIONS");
+            d.section("Connections");
         }
         for c in sockets.take(30) {
             d.field(
@@ -407,7 +326,7 @@ impl App {
             .filter(|e| e.pid == Some(p.pid) && e.start == p.start)
             .peekable();
         if events.peek().is_some() {
-            d.section("RECENT EVENTS");
+            d.section("Recent events");
         }
         for e in events.take(15) {
             d.field(
@@ -417,7 +336,7 @@ impl App {
             );
         }
         if self.check_live().is_ok() {
-            d.section("LIVE METADATA / OPEN FILES");
+            d.section("Open files");
             match actions::details(p) {
                 Ok(metrics) => {
                     for m in metrics {
@@ -430,7 +349,7 @@ impl App {
         d
     }
 
-    fn access_dialog(&self, title: &str, indices: &[usize]) -> Dialog {
+    pub(super) fn access_dialog(&self, title: &str, indices: &[usize]) -> Dialog {
         let s = &self.update.snapshot;
         let events = &self.update.events;
         let access = indices.first().map(|&i| &s.access[i]);
@@ -452,10 +371,7 @@ impl App {
                 fact("PID", a.pid.map_or_else(dash, |v| v.to_string()), Normal),
             );
             if a.source == "PipeWire" {
-                d.attribution(&a.app, resource);
-            }
-            if resource == "Input" && a.status == "open" {
-                d.field("Open devices", "An open input device does not show whether keys or pointer activity were read.", Normal);
+                d.attribution(&a.app);
             }
             d.pair(
                 fact("Source", &a.source, Blue),
@@ -477,7 +393,7 @@ impl App {
             }
         }
         if indices.len() > 1 {
-            d.section("INPUT DEVICES  /  OBSERVED SINCE");
+            d.section("Devices");
             for &i in indices {
                 let a = &s.access[i];
                 d.field(
@@ -488,10 +404,10 @@ impl App {
             }
         }
         if let Some(c) = s.sources.iter().find(|c| c.name == resource) {
-            d.section("COVERAGE");
+            d.section("Coverage");
             d.field(&c.state, &c.detail, Normal);
         }
-        d.section("RECENT ACTIVITY");
+        d.section("Recent activity");
         if let Some(summary) = stream_summary(s, events, resource) {
             d.field("Usage", summary, Accent);
         }
@@ -536,9 +452,9 @@ impl App {
             d.field("Evidence", &e.detail, Normal);
         }
         if matches!(e.kind.as_str(), "privacy" | "detection") {
-            d.attribution(&e.app, &e.resource);
+            d.attribution(&e.app);
         }
-        d.section("EVENT");
+        d.section("Event");
         d.pair(
             fact("Time", timestamp(e.at), Normal),
             fact("Unix time", e.at, Dim),
@@ -548,7 +464,7 @@ impl App {
             fact("Resource", &e.resource, Normal),
         );
         if !e.app.is_empty() || e.pid.is_some() {
-            d.section("PROCESS");
+            d.section("Process");
             d.pair(
                 fact("App", &e.app, Bold),
                 fact(
@@ -607,7 +523,13 @@ impl App {
             Subject::Event(i) => Self::event_dialog(&self.update.events[*i]),
             Subject::Access(i) => self.access_dialog(&r.cells[0], i),
             Subject::Cells | Subject::Group(..) => {
-                let mut d = Dialog::new(tabs(self.page)[self.tab], &r.cells[0], "", Accent, s.at);
+                let mut d = Dialog::new(
+                    tabs(self.page).get(self.tab).unwrap_or(&"Source"),
+                    &r.cells[0],
+                    "",
+                    Accent,
+                    s.at,
+                );
                 for (label, value) in headings.iter().zip(&r.cells).skip(1) {
                     d.field(*label, value, table::column_style(label, value, Normal));
                 }
@@ -620,11 +542,6 @@ impl App {
                             .collect::<Vec<_>>()
                             .join(", "),
                         Blue,
-                    );
-                    d.field(
-                        "RAM accounting",
-                        "Summed resident memory may count shared pages more than once.",
-                        Dim,
                     );
                 }
                 d

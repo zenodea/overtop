@@ -12,7 +12,7 @@ cargo build --release --offline
 ./target/release/overtop          # interactive dashboard
 ```
 
-On Linux, **install `pw-dump` (PipeWire) and `jq` 1.6+ for stream monitoring**. Without them direct device handles may still appear, but stream coverage will be unavailable. Optional integrations: `wayland-info` and `wl-paste` for clipboard format changes on supported wlroots sessions, `journalctl` for opted-in journal metadata, `notify-send` for opted-in desktop notices. The dashboard uses its own Unicode terminal renderer. Prefer 110 × 30 or larger, with a UTF-8 locale; no special font is required. `NO_COLOR=1` disables colors.
+On Linux, **install `pw-dump` (PipeWire) and `jq` 1.6+ for stream monitoring**. Without them direct device handles may still appear, but stream coverage will be unavailable. Optional integrations: `wayland-info` and `wl-paste` for clipboard format changes on supported wlroots sessions, `journalctl` for opted-in journal metadata, `notify-send` for opted-in desktop notices. The dashboard uses its own Unicode terminal renderer. It needs at least 80 × 24, and 110 × 30 or larger shows the side panel, with a UTF-8 locale; no special font is required.
 
 ### Choose how long to monitor
 
@@ -20,34 +20,58 @@ On Linux, **install `pw-dump` (PipeWire) and `jq` 1.6+ for stream monitoring**. 
 - **History on**: in another terminal run `./target/release/overtop daemon`. The dashboard and CLI attach automatically through a private, read-only local socket. Close the dashboard without stopping collection. Ctrl-C in the daemon's terminal stops it. Only one recorder can hold the database lock.
 - **Start at login**: see [service setup and removal](docs/service.md) for systemd user services and macOS LaunchAgents. `overtop service` prints a definition for the current executable; it never installs anything. If desired, install the binary first with `cargo install --offline --path .`. Check `doctor` again **after** activating a service: a login service may have different desktop access and PATH than your shell.
 
-History starts when the recorder starts. It cannot reconstruct activity while stopped, asleep or logged out. Sampling defaults to **two seconds**. Short-lived processes, streams and sockets can fall between samples. Loss of visibility is not treated as a confirmed stop. Service restarts and significant clock gaps are logged. Times in the dashboard are UTC.
+History starts when the recorder starts. It cannot reconstruct activity while stopped, asleep or logged out. Sampling defaults to **two seconds**. Short-lived processes, streams and sockets can fall between samples. Loss of visibility is not treated as a confirmed stop. Service restarts and significant clock gaps are logged. The dashboard shows local time; saved data and the CLI use UTC.
 
 ## Navigate
 
 | Key | View |
 | --- | --- |
-| `1` | Overview: observed access, recent activity, resource graphs and top processes |
-| `2` | Processes, applications grouped by executable or name, process tree, I/O |
-| `3` | Privacy resources, observed sessions, coverage; inspect a resource for recent users and approximate active time |
-| `4` | Connections, interface bandwidth, destinations, listeners, packets, diagnostics, history |
-| `5` | CPU, RAM, GPU and disk panels; individual core meters and history; available sensors |
-| `6` | Grouped inventory and network diagnostics, changes, opted-in log events, coverage |
-| `7` | Recent history by category, including process lifetimes and monitoring gaps |
-| `8` | Findings with evidence and severity; `d` dismisses for this UI session only |
-| `9` | Settings: `Enter` toggles or edits a value; Tab to storage and coverage |
+| `1` | Overview: apps with their resource use, devices in use, system load, traffic and recent activity |
+| `2` | Live connections with their state, age and rates; traffic, socket states and listening ports |
+| `3` | CPU, memory, GPU and traffic over time, and the busiest apps |
+| `4` | Device use over the last ten minutes, what each sense can see, and who used it |
+| `5` | CPU cores, load, temperatures and every source Overtop reads from |
+| `6` | Processes, apps grouped by executable or name, process tree, I/O |
+| `7` | Every socket, listener, interface, packet counter, host, device, hardware reading, metric and diagnostic |
+| `8` | Recent history by category, including process lifetimes and monitoring gaps. Findings carry evidence and severity; `d` dismisses one for this UI session only |
+| `9` | Settings: `Enter` toggles or edits a value; storage and coverage sit next to it |
 
-- `Tab` / `Shift-Tab` or `←` / `→` change sections. `↑` / `↓`, `j` / `k`, Page Up/Down, Home/End and mouse wheel navigate rows. `Enter` inspects. `Esc` closes the inspector or clears a filter. `?` shows help, `c` shows monitoring coverage, `q` quits the UI.
-- `/` filters the **current window** of results. In Overview, Processes, Apps and I/O, press a highlighted header letter (lowercase) or click the header to sort; repeat to reverse. `s` cycles columns. For a column-only text filter, press `f` first, then the letter or header. For example, `f` `i` filters PID on Processes. The process tree keeps its parent/child order.
+- `H` / `L`, `Tab` / `Shift-Tab` or `gt` / `gT` change tabs. `j` / `k`, arrows and the mouse wheel move by row, `Ctrl-D` / `Ctrl-U` by half a page, `Ctrl-F` / `Ctrl-B` by a page, `gg` / `G` to the ends; `zt`, `zz` and `zb` place the current row. `h` / `l` move between boxes and sections, and close or open details. `?` lists all keys and `q` quits the UI.
+- `Enter` opens details below a live page, or the inspector on a table. `i` inspects the selected app, connection or device in full. `c` shows monitoring coverage.
+- `/` filters the **current window** of results while you type; `Esc` clears it. Press a lit letter of a heading, exactly as written, or click the heading to sort; repeat to reverse. For a column-only text filter in Processes, press `f` first, then the letter or heading. For example, `f` `I` filters PID. The process tree keeps its parent/child order.
 - A process inspector shows recent CPU/GPU/RAM graphs, parent, executable, device use and network activity; it queries bounded live file/thread metadata only when requested. Group RAM totals may count shared pages more than once.
-- `Space` freezes the display, not collection. `t` opens the timeline. Move by observation with `←` / `→` or the wheel, click the time bar, jump about 10% with Page Up/Down, or use Home/End. `Enter` inspects that sample, `Esc` cancels, `L` returns to live. On an event the cursor starts at the latest available sample at or before it, or warns if it predates the oldest sample. The timeline range stays fixed until reopened. `T` still accepts a duration ago (`5m`, `2h`, `1d`) or Unix seconds. After entering history, `←` / `→` step between actual samples.
-- The timeline uses elapsed time; graphs show successive samples, which may be unevenly spaced. Overview waves scale to recent peaks except RAM (0–100%). Horizontal utilization meters always use 0–100%. Only graphics ease between readings; the numbers show the current sample. The UI holds up to 90 recent frames and a bounded event list; use [CLI queries](docs/cli.md) for earlier or more precise searches.
+- `Space` freezes the display, not collection. `t` opens the timeline. Move by observation with `←` / `→` or the wheel, click the time bar, jump about 10% with Page Up/Down, or use Home/End. `Enter` inspects that sample, `Esc` cancels, `Space` returns to live. On an event the cursor starts at the latest available sample at or before it, or warns if it predates the oldest sample. The timeline range stays fixed until reopened. `:` accepts a duration ago (`5m`, `2h`, `1d`) or Unix seconds. After entering history, `←` / `→` step between actual samples.
+- The timeline uses elapsed time; graphs show successive samples, which may be unevenly spaced. Live graphs scroll continuously, up to one sample behind, so that they never have to guess. Horizontal utilization meters always use 0–100%. Only graphics ease between readings; the numbers show the current sample. The UI holds up to 90 recent frames and a bounded event list; use [CLI queries](docs/cli.md) for earlier or more precise searches.
 - `!` on a single live process opens manual actions. Type `pause`, `resume`, `terminate`, `kill`, `nice+`, `nice-` or Linux `affinity:0,2-4`, then retype the PID. Terminating a process can lose work. Process identity and ownership are rechecked; stale, historical, grouped and protected targets are rejected. Linux scheduling changes affect the main thread. Successful actions are logged when history is on. No automatic killing, permission revocation, network blocking or privileged helper.
+
+### Colors
+
+Colors come from the terminal and follow it while the dashboard runs. Terminals that report their palette are asked directly; otherwise the theme file of Renux or Ghostty is read. To choose your own, put a `theme.json` next to `config.conf`. Every entry is optional and changes apply within a second:
+
+```json
+{
+  "accent": "#bc8cff",
+  "background": "#0d1117",
+  "text": "#c9d1d9",
+  "muted": "#8b949e",
+  "faint": "#30363d",
+  "selection": "#3b5070",
+  "ok": "#3fb950",
+  "warning": "#d29922",
+  "danger": "#f85149",
+  "download": "#4bafa7",
+  "upload": "#3fb950",
+  "memory": "#58a6ff"
+}
+```
+
+`NO_COLOR=1` disables colors. `OVERTOP_ANSI=1` keeps to the sixteen terminal colors without blended shades.
 
 ## Interpreting observations
 
 `—` means unobserved, not zero. `open` is a device handle or a running device without a confirmed reader. `streaming` is an observed active input route, which may be muted or virtual. A reported label isn't a verified PID. Permission is shown separately, usually `unknown`; Overtop does not infer grants from usage or read private permission databases. **None seen · partial** means nothing was observed through the available sources, not a guarantee that the resource is idle.
 
-On Linux, `Input ×10` can be one compositor such as Hyprland holding ten different input-device paths open. Inspect the row in **Privacy → Resources** to see the paths and individual observation times. The Sessions and History views retain the separate events.
+On Linux, `Input ×10` can be one compositor such as Hyprland holding ten different input-device paths open. Inspect the row in **Tables → Devices** to see the paths and individual observation times. **History → Privacy** retains the separate events.
 
 | Area | Linux | macOS backend (not yet tested on hardware) |
 | --- | --- | --- |
@@ -61,7 +85,7 @@ On both platforms, `watch_path` opts into metadata changes on exact files/direct
 
 ### Network and detections
 
-The network page uses OS counters, **not a raw packet sniffer**. `Settings → Detailed packet counters` adds protocol counters and, on Linux where available, packet rates, average bytes/packet, TCP round-trip and segment-size summaries, and retransmits. These are not individual packet records. No payloads, reverse DNS queries, external lookups or remote telemetry. TCP rates need established sockets visible in consecutive samples. Shared sockets, UDP and short-lived connections may have no process rates. Interface sums can include virtual interfaces and count traffic more than once.
+The network pages use OS counters, **not a raw packet sniffer**. `Settings → Detailed packet counters` adds protocol counters and, on Linux where available, packet rates, average bytes/packet, TCP round-trip and segment-size summaries, and retransmits. These are not individual packet records. No payloads, reverse DNS queries, external lookups or remote telemetry. TCP rates need established sockets visible in consecutive samples. Shared sockets, UDP and short-lived connections may have no process rates. Interface sums can include virtual interfaces and count traffic more than once.
 
 Findings include first-observed app/resource pairs in recent history, observed same-process access/upload overlap, CPU and upload thresholds, CPU/upload spikes relative to recent samples, and optional IP list matches. Statistical comparisons start after ten usable samples and reset on monitoring gaps. They are not a malware verdict. The optional `threat_list` is a **local** file up to 1 MiB with one literal IPv4/IPv6 address per line and `#` comments. No automatic list downloads. Desktop notices are generic, off by default and rate limited.
 

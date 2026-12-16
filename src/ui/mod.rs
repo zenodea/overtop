@@ -1,21 +1,26 @@
-//! Shared time cursor, navigation and inspector. Collectors run off the terminal thread.
+//! Time, keys and what covers the pages. Collectors run off the terminal thread.
 mod columns;
-mod dashboard;
 mod data;
 mod inspector;
 mod motion;
+mod pages;
+mod panel;
 mod render;
 mod table;
 #[cfg(test)]
 mod tests;
 mod timeline;
-use self::{data::*, inspector::Dialog};
+mod view;
+mod world;
+use self::{data::*, inspector::Dialog, view::View, world::World};
 use crate::{
     actions, config,
     model::*,
     runtime::{self, Update},
     store::Store,
-    terminal::{Canvas, Key, Style, Style::*, Terminal},
+    terminal::{
+        Canvas, Color, Key, Style, Style::*, Terminal, clip, mix, palette, rich, width, wrap,
+    },
 };
 use std::{
     collections::VecDeque,
@@ -40,24 +45,15 @@ enum Prompt {
 impl Prompt {
     fn label(&self) -> String {
         match self {
-            Self::Column => {
-                "Filter by column · click a header or press its highlighted letter".into()
+            Self::Column | Self::Filter(None) => String::new(),
+            Self::Filter(Some((_, label))) => format!("{label}:"),
+            Self::Time => "Go to 5m, 2h, 1d ago or a Unix time:".into(),
+            Self::Action(_) => {
+                "pause, resume, terminate, kill, nice+, nice- or affinity:0,1:".into()
             }
-            Self::Filter(None) => "Filter all columns · Enter apply / Esc cancel".into(),
-            Self::Filter(Some((_, label))) => format!("Filter {label} · Enter apply / Esc cancel"),
-            Self::Time => "Jump back: 5m, 2h, 1d, or Unix seconds · Enter go / Esc cancel".into(),
-            Self::Action(p) => format!(
-                "PID {} · pause / resume / terminate / kill / nice+ / nice- / affinity:0,1",
-                p.pid
-            ),
-            Self::Confirm(p, action) => format!(
-                "Confirm {action} on {} · type PID {} or Esc to cancel",
-                p.name, p.pid
-            ),
-            Self::Number(name) => format!("Set {name} · Enter save / Esc cancel"),
-            Self::Clear(kind) => {
-                format!("Erase saved {kind} and exit? Type DELETE {kind} · Esc cancel")
-            }
+            Self::Confirm(p, action) => format!("{action} {}? Type {}:", p.name, p.pid),
+            Self::Number(name) => format!("{name}:"),
+            Self::Clear(kind) => format!("Erase saved {kind} and quit? Type DELETE {kind}:"),
         }
     }
 }
@@ -72,7 +68,11 @@ struct App {
     index: usize,
     sort: usize,
     reverse: bool,
-    table_header: Option<(usize, usize)>,
+    view: View,
+    width: usize,
+    ready: Option<Table>,
+    pending_key: Option<char>, // the first key of gg, gt, zz
+    help: bool,
     filter_column: Option<usize>,
     dialog: Option<Dialog>,
     timeline: Option<timeline::Timeline>,
@@ -86,8 +86,12 @@ struct App {
     exit_after_clear: bool,
 }
 impl App {
-    fn new(update: Update) -> Self {
+    fn new(update: Update, tick: f64) -> Self {
         let frames = VecDeque::from([update.snapshot.clone()]);
+        let mut view = View::new();
+        (view.tick, view.live.now) = (tick, tick);
+        view.live.ingest(update.snapshot.clone(), &update.events);
+        view.settle_in();
         Self {
             update,
             pending: None,
@@ -99,7 +103,11 @@ impl App {
             index: 0,
             sort: 2,
             reverse: false,
-            table_header: None,
+            view,
+            width: 0,
+            ready: None,
+            pending_key: None,
+            help: false,
             filter_column: None,
             dialog: None,
             timeline: None,
@@ -125,29 +133,39 @@ impl App {
             .is_none_or(|s| s.at != latest.snapshot.at)
         {
             self.frames.push_back(latest.snapshot.clone());
+            self.view
+                .live
+                .ingest(latest.snapshot.clone(), &latest.events);
             if self.frames.len() > 90 {
                 self.frames.pop_front();
             }
         }
         if self.mode == Mode::Live {
             self.update = latest;
+            self.ready = None;
             self.refresh_socket();
         } else {
             self.pending = Some(latest);
         }
     }
     fn change(&mut self, page: usize, tab: usize) {
-        if self.tab != tab {
+        if (self.page, self.tab) != (page, tab) {
             self.sort = 2;
             self.reverse = false;
+            self.index = 0;
+            self.filter_column = None;
+            self.set_query(String::new());
         }
-        self.table_header = None;
-        self.page = page;
-        self.tab = tab;
-        self.index = 0;
-        self.filter_column = None;
-        self.query.clear();
+        (self.page, self.tab) = (page, tab);
+        self.view.page = page;
+        self.view.calm_down();
         self.dialog = None;
+    }
+    fn set_query(&mut self, text: String) {
+        self.index = 0;
+        self.ready = None;
+        self.view.query = text.clone();
+        self.query = text;
     }
     fn ask(&mut self, p: Prompt) {
         self.input.clear();
@@ -193,7 +211,7 @@ impl App {
             (s, e)
         } else {
             let db = db.ok_or(expired)?;
-            archive = db.series(0, at, motion::WINDOW)?;
+            archive = db.series(0, at, WINDOW)?;
             let s = archive
                 .last()
                 .filter(|s| s.at == at)
@@ -218,7 +236,12 @@ impl App {
             self.pending = Some(old);
         }
         self.index = 0;
+        self.ready = None;
         self.dialog = None;
+        let mut story: Vec<_> = self.history().collect();
+        story.reverse();
+        self.view.shown = Some(World::replay(&story, &self.update.events));
+        self.view.settle_in();
         Ok(())
     }
     fn back_live(&mut self) {
@@ -228,13 +251,16 @@ impl App {
         self.mode = Mode::Live;
         self.archive.clear();
         self.index = 0;
+        self.ready = None;
+        self.view.shown = None;
+        self.view.settle_in();
     }
     fn check_live(&self) -> Result<(), String> {
         if self.mode != Mode::Live
             || !self.error.is_empty()
             || now().abs_diff(self.update.snapshot.at) > self.update.cfg.interval * 3 + 5
         {
-            return Err("Controls require a fresh live view · press L".into());
+            return Err("Only possible on a live view · space".into());
         }
         Ok(())
     }
@@ -283,8 +309,7 @@ impl App {
             Prompt::Column => (),
             Prompt::Filter(scope) => {
                 self.filter_column = scope.map(|(col, _)| col).filter(|_| !text.is_empty());
-                self.query = text;
-                self.index = 0;
+                self.set_query(text);
             }
             Prompt::Time => {
                 self.jump(parse_time(&text, now())?)?;
@@ -341,7 +366,44 @@ impl App {
         }
         Ok(())
     }
+    /// Everything known about the thing under the cursor of a live page.
+    fn inspect_live(&mut self) -> Result<(), String> {
+        let s = &self.update.snapshot;
+        let pick = self.view.pick[self.page].as_str();
+        let dialog = match self.page {
+            0 => {
+                let mut mine: Vec<_> = self.view.members(pick).collect();
+                mine.sort_by(|a, b| b.cpu.unwrap_or(0.).total_cmp(&a.cpu.unwrap_or(0.)));
+                mine.first().map(|p| self.process_dialog(p))
+            }
+            1 => self.view.socket(pick).map(|c| self.connection_dialog(c)),
+            3 => {
+                let group = access_groups(s, pick).into_iter().next();
+                Some(self.access_dialog(pick, &group.unwrap_or_default()))
+            }
+            _ => {
+                let mut t = Table::default();
+                t.sources(s);
+                let row = t.rows.iter().find(|r| r.cells[0] == pick);
+                row.map(|r| self.describe(r, &t.headings))
+            }
+        };
+        self.dialog = Some(dialog.ok_or("Nothing more to show here")?);
+        Ok(())
+    }
+    /// The one process an action would hit. Never a group.
+    fn target(&self) -> Option<Process> {
+        if self.page == 0 {
+            let mut mine = self.view.members(&self.view.pick[0]);
+            return mine.next().filter(|_| mine.next().is_none()).cloned();
+        }
+        let pid = self.current()?.pid?;
+        self.update.snapshot.process(pid).cloned()
+    }
     fn inspect(&mut self) -> Result<(), String> {
+        if self.page < LIVE {
+            return self.inspect_live();
+        }
         let table = self.table();
         let Some(row) = table
             .rows
@@ -349,10 +411,10 @@ impl App {
         else {
             return Ok(());
         };
-        if self.page == 8 && self.tab == 0 {
+        if (self.page, self.tab) == (SETTINGS, 0) {
             return self.setting(&row.cells[0], None);
         }
-        if self.page == 8 && self.tab == 1 && row.cells[0] == "Clear saved history" {
+        if (self.page, self.tab) == (SETTINGS, 1) && row.cells[0] == "Clear saved history" {
             self.check_live()?;
             if self.update.persistent {
                 return Err("Stop the monitoring service before clearing history".into());
@@ -364,17 +426,16 @@ impl App {
         Ok(())
     }
     fn column_key(&self, key: Key) -> Option<usize> {
-        if self.page > 1 || self.tab == 2 {
+        if self.page != PROCESSES || self.tab == 2 {
             return None;
         }
         match key {
             Key::Char(k) => columns::shortcut(self.tab, k),
             Key::Click(x, y) => {
-                let (w, row) = self.table_header?;
-                if y != row {
+                if y != 3 {
                     return None;
                 }
-                table::column_at(&self.table(), w, x)
+                table::column_at(&self.table(), self.width, x)
             }
             _ => None,
         }
@@ -385,6 +446,7 @@ impl App {
             return Ok(true);
         }
         self.message.clear();
+        self.ready = None;
         if self.timeline.is_some() {
             if key == Char('q') {
                 return Ok(true);
@@ -406,7 +468,12 @@ impl App {
         }
         if self.prompt.is_some() {
             match key {
-                Esc => self.prompt = None,
+                Esc => {
+                    if let Some(Prompt::Filter(_)) = self.prompt.take() {
+                        self.filter_column = None;
+                        self.set_query(String::new());
+                    }
+                }
                 Enter => {
                     self.submit()?;
                     if self.exit_after_clear {
@@ -419,18 +486,43 @@ impl App {
                 Char(ch) if !ch.is_control() && self.input.len() < 256 => self.input.push(ch),
                 _ => {}
             }
+            // A filter works while it is typed.
+            if let Some(Prompt::Filter(scope)) = &self.prompt {
+                self.filter_column = scope.map(|(col, _)| col).filter(|_| !self.input.is_empty());
+                self.set_query(self.input.clone());
+            }
             return Ok(false);
         }
         if let Some(d) = &mut self.dialog {
             match key {
-                Esc | Enter => self.dialog = None,
+                Esc | Enter | Char('i' | 'h') => self.dialog = None,
                 Char('q') => return Ok(true),
                 Down | Char('j') | ScrollDown => d.scroll = (d.scroll + 1).min(d.max_scroll),
                 Up | Char('k') | ScrollUp => d.scroll = d.scroll.saturating_sub(1),
-                Home => d.scroll = 0,
-                End => d.scroll = d.max_scroll,
-                PageDown => d.scroll = (d.scroll + 10).min(d.max_scroll),
-                PageUp => d.scroll = d.scroll.saturating_sub(10),
+                Home | Char('g') => d.scroll = 0,
+                End | Char('G') => d.scroll = d.max_scroll,
+                PageDown | Ctrl('d') => d.scroll = (d.scroll + 10).min(d.max_scroll),
+                PageUp | Ctrl('u') => d.scroll = d.scroll.saturating_sub(10),
+                _ => {}
+            }
+            return Ok(false);
+        }
+        if self.help {
+            self.help = false;
+            return Ok(key == Char('q'));
+        }
+        if let (Some(first), Char(c)) = (self.pending_key.take(), key) {
+            match (first, c) {
+                ('g', 'g') => self.step_rows(isize::MIN / 2),
+                ('g', 't') => self.change((self.page + 1) % 9, 0),
+                ('g', 'T') => self.change((self.page + 8) % 9, 0),
+                ('z', _) => {
+                    let at = match self.page {
+                        LIVE.. => self.index,
+                        _ => self.view.place(),
+                    };
+                    self.view.align(c, at);
+                }
                 _ => {}
             }
             return Ok(false);
@@ -439,88 +531,141 @@ impl App {
             self.reverse = self.sort == col && !self.reverse;
             self.sort = col;
             self.index = 0;
+            self.ready = None;
             return Ok(false);
         }
+        let half = (self.view.room.get() / 2).max(1) as isize;
         match key {
             Char('q') => return Ok(true),
+            Char('?') => self.help = true,
             Char(ch @ '1'..='9') => self.change((ch as u8 - b'1') as usize, 0),
-            Char('c') => self.change(8, 2),
-            Char('L') => self.back_live(),
+            Char('L') | Tab => self.change((self.page + 1) % 9, 0),
+            Char('H') | BackTab => self.change((self.page + 8) % 9, 0),
+            Char('c') => self.change(SETTINGS, 2),
             Char(' ') => {
                 if self.mode == Mode::Live {
                     self.mode = Mode::Frozen;
+                    self.view.shown = Some(self.view.live.clone());
                 } else {
                     self.back_live();
                 }
             }
-            Char('/') => {
+            Char('/') if self.page != 2 => {
                 self.ask(Prompt::Filter(None));
                 self.input = self.query.clone();
             }
-            Char('f') if self.page <= 1 && self.tab != 2 => self.ask(Prompt::Column),
+            Char('f') if self.page == PROCESSES && self.tab != 2 => self.ask(Prompt::Column),
             Char('t') => self.open_timeline()?,
-            Char('T') => {
+            Char(':') => {
                 self.ask(Prompt::Time);
                 if let Some(at) = self.current().and_then(|r| r.at) {
                     self.input = at.to_string();
                 }
             }
-            Char('s') if self.page <= 1 && self.tab != 2 => {
-                self.sort = (self.sort + 1) % columns::keys(self.tab).len();
-                self.reverse = false;
-                self.index = 0;
-            }
             Char('!') => {
                 self.check_live()?;
-                let p = self
-                    .current()
-                    .and_then(|r| r.pid)
-                    .and_then(|pid| self.update.snapshot.process(pid))
-                    .ok_or("Select a single process for actions")?
-                    .clone();
+                let p = self.target().ok_or("Pick a single process in Processes")?;
                 self.ask(Prompt::Action(p));
             }
-            Char('d') if self.page == 7 => {
+            Char('d') if (self.page, self.tab) == (HISTORY, 1) => {
                 if let Some(row) = self.current()
                     && let Some(e) = self.update.events.iter().find(|e| {
                         e.kind == "detection" && Some(e.at) == row.at && e.title == row.cells[3]
                     })
                 {
-                    self.dismissed.push(e.clone());
-                    self.message = "Dismissed for this view · history retained".into();
+                    let e = e.clone();
+                    self.view.live.forget(&e);
+                    self.dismissed.push(e);
+                    self.ready = None;
+                    self.message = "Dismissed here · still in the saved history".into();
                 }
             }
+            Char(c @ ('g' | 'z')) => self.pending_key = Some(c),
+            Char('i') => self.inspect()?,
+            Enter if self.page >= LIVE => self.inspect()?,
+            Enter => self.view.toggle(),
+            Esc if self.page < LIVE && self.view.open[self.page] => self.view.toggle(),
             Esc => {
-                self.query.clear();
                 self.filter_column = None;
-                self.index = 0;
+                self.set_query(String::new());
             }
-            Enter => self.inspect()?,
             Left | Right if self.mode != Mode::Live => self.step(key == Right)?,
-            Left | Right | BackTab | Tab | Char('h' | 'l') => {
-                if self.page == 0 {
-                    self.change(1, 0);
-                } else {
-                    let n = tabs(self.page).len();
-                    let fwd = matches!(key, Tab | Right | Char('l'));
-                    self.change(self.page, (self.tab + if fwd { 1 } else { n - 1 }) % n);
-                }
-            }
-            Up | Char('k') | ScrollUp => self.index = self.index.saturating_sub(1),
-            Down | Char('j') | ScrollDown | PageDown | End => {
-                let end = self.table().rows.len().saturating_sub(1);
-                self.index = if key == End {
-                    end
-                } else {
-                    (self.index + if key == PageDown { 10 } else { 1 }).min(end)
-                };
-            }
-            PageUp => self.index = self.index.saturating_sub(10),
-            Home => self.index = 0,
-            Char('?') => self.dialog = Some(Dialog::help()),
+            Left | Char('h') => self.across(-1),
+            Right | Char('l') => self.across(1),
+            Up | Char('k') | ScrollUp => self.down(-1),
+            Down | Char('j') | ScrollDown => self.down(1),
+            Ctrl('d') => self.step_rows(half),
+            Ctrl('u') => self.step_rows(-half),
+            PageDown | Ctrl('f') => self.step_rows(2 * half),
+            PageUp | Ctrl('b') => self.step_rows(-2 * half),
+            Home => self.step_rows(isize::MIN / 2),
+            Char('G') | End => self.step_rows(isize::MAX / 2),
+            Click(x, y) => self.click(x, y),
+            Char(c) if self.page < LIVE && self.view.columns().contains(c) => self.view.order(c),
             _ => {}
         }
         Ok(false)
+    }
+    fn across(&mut self, by: isize) {
+        if self.page < LIVE {
+            self.view.go(by, 0);
+        } else {
+            let n = tabs(self.page).len() as isize;
+            self.change(self.page, (self.tab as isize + by).rem_euclid(n) as usize);
+        }
+    }
+    fn down(&mut self, by: isize) {
+        if self.page < LIVE {
+            self.view.go(0, by);
+        } else {
+            self.step_rows(by);
+        }
+    }
+    /// Move the cursor by rows. The light follows through every row in between.
+    fn step_rows(&mut self, by: isize) {
+        if self.page < LIVE {
+            return self.view.step(by);
+        }
+        let count = self
+            .ready
+            .as_ref()
+            .map_or_else(|| self.table().rows.len(), |t| t.rows.len());
+        let last = count.saturating_sub(1);
+        let from = self.index.min(last);
+        let to = from.saturating_add_signed(by).min(last);
+        let mut passed: Vec<_> = if from < to {
+            (from..to).collect()
+        } else {
+            (to + 1..=from).rev().take(from - to).collect()
+        };
+        // Only rows near the cursor can be on screen.
+        passed.drain(..passed.len().saturating_sub(200));
+        let keys: Vec<_> = passed.into_iter().map(|i| self.trail_key(i)).collect();
+        self.view.comet.extend(&keys);
+        self.index = to;
+    }
+    fn click(&mut self, x: usize, y: usize) {
+        let within = |&&(a, b): &&(usize, usize)| (a..b).contains(&x);
+        if y < 2 {
+            let hits = self.view.page_hits.borrow();
+            let hit = hits.iter().position(|h| within(&h));
+            drop(hits);
+            if let Some(page) = hit {
+                self.change(page, 0);
+            }
+        } else if self.page < LIVE {
+            self.view.click(x, y);
+        } else if y == 2 {
+            let hits = self.view.head_hits.borrow();
+            let hit = hits.iter().position(|h| within(&&(h.0, h.1)));
+            drop(hits);
+            if let Some(tab) = hit {
+                self.change(self.page, tab);
+            }
+        } else if (4..4 + self.view.room.get()).contains(&y) {
+            let to = self.view.top[self.page].get() + y - 4;
+            self.step_rows(to as isize - self.index as isize);
+        }
     }
 }
 fn parse_time(text: &str, now: i64) -> Result<i64, String> {
@@ -543,100 +688,80 @@ fn parse_time(text: &str, now: i64) -> Result<i64, String> {
         .ok_or_else(|| error.into())
 }
 
+/// Samples of saved history that lead up to a past moment.
+const WINDOW: usize = 32;
+
 pub fn run() -> Result<(), String> {
     let mut terminal = Terminal::enter()
         .map_err(|e| format!("Interactive terminal required ({e}); try overtop --help"))?;
+    terminal.follow_theme(config::theme_path());
     let updates = runtime::subscribe();
+    let beats = world::beats();
+    let start = Instant::now();
     let mut app = None::<App>;
-    let mut dirty = true;
-    let mut previous = (0, 0);
-    let mut scene = Canvas::new(0, 0);
-    let mut transition: Option<Instant> = None;
-    let colors = std::env::var_os("NO_COLOR").is_none();
     loop {
-        match updates.try_recv() {
-            Ok(result) => {
-                match (&mut app, result) {
-                    (Some(state), Ok(update)) => {
-                        let animate = state.mode == Mode::Live
-                            && state.dialog.is_none()
-                            && state.prompt.is_none()
-                            && state.timeline.is_none()
-                            && (state.page == 0
-                                || (state.page == 4 && state.tab <= 1 && state.query.is_empty()))
-                            && state.update.snapshot.at != update.snapshot.at;
-                        state.accept(update);
-                        if animate {
-                            transition = Some(Instant::now());
-                        }
-                    }
-                    (None, Ok(update)) => app = Some(App::new(update)),
-                    (Some(state), Err(e)) => state.error = e,
-                    (None, Err(e)) => return Err(e),
+        let tick = start.elapsed().as_secs_f64();
+        if let Some(state) = &mut app {
+            state.view.tick = tick;
+            state.view.live.now = tick;
+            state.view.comet.fly(tick);
+            for beat in beats.try_iter() {
+                match beat {
+                    world::Beat::Load(v) => state.view.live.pulse_in(v),
+                    world::Beat::Usb(v) => state.view.live.usb = v,
                 }
-                dirty = true;
             }
+        }
+        match updates.try_recv() {
+            Ok(Ok(update)) => match &mut app {
+                Some(state) => state.accept(update),
+                None => app = Some(App::new(update, tick)),
+            },
+            Ok(Err(e)) => match &mut app {
+                Some(state) => state.error = e,
+                None => return Err(e),
+            },
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 return Err("Monitoring thread stopped".into());
             }
             Err(_) => {}
         }
+        terminal.refresh_theme().map_err(|e| e.to_string())?;
         let (w, h) = terminal.size();
-        if previous != (w, h) {
-            dirty = true;
-            transition = None;
-            previous = (w, h);
-        }
-        let tick = Instant::now();
-        // Reuse the last layout during motion: never rebuild or re-sort a table per frame.
-        if dirty || transition.is_some() {
-            let mut color = colors;
-            if let Some(state) = &mut app {
-                color &= state.update.cfg.color;
-                if dirty {
-                    scene = state.render(w, h);
-                }
-                let duration = if state.dialog.is_some() { 0.42 } else { 0.56 };
-                let t = transition.map_or(1., |start| {
-                    (tick.duration_since(start).as_secs_f64() / duration).min(1.)
-                });
-                if t >= 1. {
-                    transition = None;
-                }
-                if let Some(dialog) = &state.dialog {
-                    if w >= 52 && h >= 13 {
-                        dialog.highlight(&mut scene, t);
-                    }
-                } else if !dirty || t < 1. {
-                    motion::paint(state, &mut scene, w, h, t);
-                }
-            } else {
-                scene = Canvas::new(w, h);
-                scene.put(1, 0, "◈ OVERTOP   ·   Sampling local sources…", Accent);
+        let mut wait = 33;
+        let (scene, color) = match &mut app {
+            Some(state) if tick >= 0.9 => {
+                state.width = w;
+                let scene = state.render(w, h);
+                // 60 frames a second while something eases, 30 while only the graphs flow. A
+                // table at rest has nothing that flows.
+                wait = match state.page {
+                    _ if state.view.moving.get() => 16,
+                    LIVE.. => 100,
+                    _ => 33,
+                };
+                (scene, state.update.cfg.color)
             }
-            terminal.draw(&scene, color).map_err(|e| e.to_string())?;
-            dirty = false;
-        }
-        let wait = if transition.is_some() {
-            Duration::from_millis(20).saturating_sub(tick.elapsed())
-        } else {
-            Duration::from_millis(100)
+            _ => (render::splash(w, h, tick), true),
         };
-        if let Some(key) = terminal.poll(wait).map_err(|e| e.to_string())? {
-            if let Some(state) = &mut app {
-                let had_dialog = state.dialog.is_some();
-                match state.handle(key) {
-                    Ok(true) => break,
-                    Err(e) => state.message = e,
-                    _ => {}
+        terminal.draw(&scene, color).map_err(|e| e.to_string())?;
+        // Act on every waiting key before drawing, so holding one never lags behind.
+        let spent = start.elapsed().as_secs_f64() - tick;
+        let mut wait = Duration::from_millis(wait).saturating_sub(Duration::from_secs_f64(spent));
+        while let Some(key) = terminal.poll(wait).map_err(|e| e.to_string())? {
+            wait = Duration::ZERO;
+            let Some(state) = &mut app else {
+                if matches!(key, Key::Ctrl('c') | Key::Char('q')) {
+                    return Ok(());
                 }
-                // Input takes priority; only a newly opened inspector starts another animation.
-                transition = (!had_dialog && state.dialog.is_some()).then(Instant::now);
-                dirty = true;
-            } else if matches!(key, Key::Ctrl('c') | Key::Char('q')) {
-                break;
+                continue;
+            };
+            state.view.tick = start.elapsed().as_secs_f64();
+            match state.handle(key) {
+                Ok(true) => return Ok(()),
+                Err(e) => state.message = e,
+                _ => {}
             }
         }
     }
-    Ok(())
 }

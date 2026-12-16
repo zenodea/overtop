@@ -28,9 +28,10 @@ impl Dialog {
         for item in &self.blocks {
             match item {
                 Block::Section(text) => {
-                    let start = width(text) + 2;
+                    let start = width(text) + 3;
                     lines.push(vec![
-                        (0, (*text).into(), Accent),
+                        (0, "▎".into(), Accent),
+                        (2, (*text).into(), Bold),
                         (start, "─".repeat(n.saturating_sub(start)), Dim),
                     ]);
                 }
@@ -54,8 +55,8 @@ impl Dialog {
                     if width(local).max(width(remote)) + 3 <= n / 2 {
                         let right = n / 2 + 3;
                         lines.push(vec![
-                            (0, "LOCAL".into(), Blue),
-                            (right, "REMOTE".into(), Purple),
+                            (0, "Local".into(), Blue),
+                            (right, "Remote".into(), Purple),
                         ]);
                         lines.push(vec![
                             (0, local.clone(), Bold),

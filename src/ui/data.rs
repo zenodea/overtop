@@ -3,41 +3,38 @@ use std::collections::BTreeMap;
 
 pub(super) const PAGES: [&str; 9] = [
     "Overview",
-    "Processes",
-    "Privacy",
     "Network",
-    "Hardware",
+    "Graphs",
+    "Privacy",
     "System",
+    "Processes",
+    "Tables",
     "History",
-    "Detections",
     "Settings",
 ];
-pub(super) const RESOURCES: [&str; 7] = [
-    "Microphone",
-    "Screen",
-    "Camera",
-    "System audio",
-    "Input",
-    "Screenshot",
-    "Clipboard",
-];
+/// The first five pages are live views. The rest are tables, and these are their sections.
+pub(super) const LIVE: usize = 5;
+pub(super) const PROCESSES: usize = 5;
+pub(super) const TABLES: usize = 6;
+pub(super) const HISTORY: usize = 7;
+pub(super) const SETTINGS: usize = 8;
 pub(super) fn tabs(page: usize) -> &'static [&'static str] {
     match page {
-        1 => &["Processes", "Apps", "Tree", "I/O"],
-        2 => &["Resources", "Sessions", "Coverage"],
-        3 => &[
-            "Connections",
-            "Bandwidth",
-            "Destinations",
+        PROCESSES => &["Processes", "Apps", "Tree", "I/O"],
+        TABLES => &[
+            "Sockets",
             "Listeners",
+            "Interfaces",
             "Packets",
+            "Hosts",
+            "Devices",
+            "Hardware",
+            "Metrics",
             "Diagnostics",
-            "History",
         ],
-        4 => &["Hardware", "Cores", "Sensors"],
-        5 => &["System", "Changes", "Logs", "Coverage"],
-        6 => &[
+        HISTORY => &[
             "All",
+            "Findings",
             "Privacy",
             "Network",
             "Process",
@@ -45,9 +42,8 @@ pub(super) fn tabs(page: usize) -> &'static [&'static str] {
             "Monitoring",
             "Log",
         ],
-        7 => &["All", "Notice", "Warning", "Critical"],
-        8 => &["Settings", "Storage", "Coverage"],
-        _ => &["Overview"],
+        SETTINGS => &["Settings", "Storage", "Coverage"],
+        _ => &[""],
     }
 }
 
@@ -86,7 +82,34 @@ pub(super) fn age(n: i64) -> String {
         _ => format!("{}d {}h", n / 86400, n / 3600 % 24),
     }
 }
+/// Seconds between UTC and the clock on the wall at that moment, summer time included.
+pub(super) fn zone(at: i64) -> i64 {
+    // The start of libc's `struct tm`, the same on Linux and macOS, with room to spare.
+    #[repr(C)]
+    struct Tm {
+        fields: [i32; 9],
+        offset: isize,
+        spare: [usize; 4],
+    }
+    unsafe extern "C" {
+        fn localtime_r(at: *const i64, tm: *mut Tm) -> *mut Tm;
+    }
+    if cfg!(test) {
+        return 0;
+    }
+    let mut tm = Tm {
+        fields: [0; 9],
+        offset: 0,
+        spare: [0; 4],
+    };
+    // SAFETY: both pointers are valid for the call, and the buffer is larger than libc writes.
+    if unsafe { localtime_r(&at, &mut tm) }.is_null() {
+        return 0;
+    }
+    tm.offset as i64
+}
 pub(super) fn clock(at: i64) -> String {
+    let at = at + zone(at);
     format!("{:02}:{:02}:{:02}", at / 3600 % 24, at / 60 % 60, at % 60)
 }
 // Civil date from days since the Unix epoch; H. Hinnant's Gregorian era algorithm.
@@ -94,6 +117,8 @@ pub(super) fn timestamp(at: i64) -> String {
     if at <= 0 {
         return dash();
     }
+    let time = clock(at);
+    let at = at + zone(at);
     let z = at / 86400 + 719468;
     let era = z / 146097;
     let d = z % 146097;
@@ -103,7 +128,7 @@ pub(super) fn timestamp(at: i64) -> String {
     let date = day - (153 * m + 2) / 5 + 1;
     let month = if m < 10 { m + 3 } else { m - 9 };
     let year = y + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{date:02} {} UTC", clock(at))
+    format!("{year:04}-{month:02}-{date:02} {time}")
 }
 pub(super) fn total_net(s: &Snapshot, upload: bool) -> Option<u64> {
     s.interfaces
@@ -192,17 +217,13 @@ impl Table {
         self.add(vec![name.into(), value], Accent);
     }
     fn metric_rows(&mut self, metrics: &[Metric]) {
-        self.columns(&[("METRIC", 30), ("VALUE", 30)]);
+        self.columns(&[("Metric", 30), ("Value", 30)]);
         for m in metrics {
             self.metric(&m.name, m.value.clone());
         }
     }
-    fn sources(&mut self, s: &Snapshot) {
-        self.columns(&[
-            ("SOURCE", 20),
-            ("COVERAGE", 13),
-            ("EVIDENCE / LIMITATIONS", 32),
-        ]);
+    pub fn sources(&mut self, s: &Snapshot) {
+        self.columns(&[("Source", 20), ("Coverage", 13), ("Evidence", 32)]);
         for c in &s.sources {
             self.add(
                 vec![c.name.clone(), c.state.clone(), c.detail.clone()],
@@ -210,19 +231,16 @@ impl Table {
             );
         }
     }
-    fn events(&mut self, events: &[Event], kind: &str, level: &str, hidden: &[Event]) {
+    fn events(&mut self, events: &[Event], kind: &str, hidden: &[Event]) {
         self.columns(&[
-            ("UTC", 10),
-            ("KIND", 12),
-            ("LEVEL", 10),
-            ("EVENT", 35),
-            ("APP", 16),
+            ("Time", 10),
+            ("Kind", 12),
+            ("Level", 10),
+            ("Event", 35),
+            ("App", 16),
         ]);
         for (index, e) in events.iter().enumerate() {
-            if (!kind.is_empty() && e.kind != kind)
-                || (!level.is_empty() && e.level != level)
-                || hidden.contains(e)
-            {
+            if (!kind.is_empty() && e.kind != kind) || hidden.contains(e) {
                 continue;
             }
             let r = self.add(
@@ -238,7 +256,7 @@ impl Table {
             r.at = Some(e.at);
             r.subject = Subject::Event(index);
         }
-        self.empty = "No matching events in this window";
+        self.empty = "Nothing happened yet";
     }
 }
 fn add_opt<T: std::ops::Add<Output = T> + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
@@ -269,34 +287,27 @@ fn process_table(t: &mut Table, s: &Snapshot, tab: usize, col: usize, reverse: b
     let io = tab == 3;
     let groups = tab == 1;
     t.columns(&[
-        (
-            if groups {
-                "APP / EXECUTABLE"
-            } else {
-                "PROCESS"
-            },
-            22,
-        ),
-        (if groups { "COUNT" } else { "PID" }, 8),
+        (if groups { "App" } else { "Process" }, 22),
+        (if groups { "Count" } else { "PID" }, 8),
     ]);
     if io {
         t.columns(&[
-            ("READ", 11),
-            ("WRITE", 11),
-            ("DOWN", 11),
-            ("UP", 11),
-            ("THREADS", 9),
-            ("NICE", 6),
+            ("Read", 11),
+            ("Write", 11),
+            ("Rx", 11),
+            ("Tx", 11),
+            ("Threads", 9),
+            ("Nice", 6),
         ]);
     } else {
         t.columns(&[
             ("CPU", 9),
-            ("RAM", 9),
+            ("Memory", 9),
             ("GPU", 8),
-            ("UP", 10),
-            ("ACCESS", 18),
-            ("USER", 12),
-            ("STATE", 7),
+            ("Tx", 10),
+            ("Devices", 18),
+            ("User", 12),
+            ("State", 7),
         ]);
     }
     let mut rows: Vec<(&Process, String)> = Vec::new();
@@ -415,7 +426,7 @@ fn process_table(t: &mut Table, s: &Snapshot, tab: usize, col: usize, reverse: b
 }
 // Merge overlapping windows rather than adding concurrent readers' durations twice.
 pub(super) fn stream_summary(s: &Snapshot, events: &[Event], resource: &str) -> Option<String> {
-    let midnight = s.at - s.at.rem_euclid(86400);
+    let midnight = s.at - (s.at + zone(s.at)).rem_euclid(86400);
     let mut windows: Vec<_> = events
         .iter()
         .filter(|e| {
@@ -445,7 +456,7 @@ pub(super) fn stream_summary(s: &Snapshot, events: &[Event], resource: &str) -> 
         end = end.max(stop);
     }
     Some(format!(
-        "Today (UTC) · {} observed streams · ~{} active in this window",
+        "Today · {} observed streams · ~{} active in this window",
         windows.len(),
         age(duration)
     ))
@@ -481,15 +492,15 @@ pub(super) fn access_groups(s: &Snapshot, name: &str) -> Vec<Vec<usize>> {
 }
 fn privacy(t: &mut Table, s: &Snapshot, events: &[Event]) {
     t.columns(&[
-        ("RESOURCE", 16),
-        ("OBSERVED", 14),
-        ("APP", 17),
+        ("Resource", 16),
+        ("Observed", 14),
+        ("App", 17),
         ("PID", 8),
-        ("PERMISSION", 14),
-        ("DURATION", 12),
-        ("SOURCE", 14),
+        ("Permission", 14),
+        ("Duration", 12),
+        ("Source", 14),
     ]);
-    for name in RESOURCES {
+    for name in world::SENSES {
         let groups = access_groups(s, name);
         let idle = groups.is_empty();
         for group in groups {
@@ -524,23 +535,23 @@ fn privacy(t: &mut Table, s: &Snapshot, events: &[Event]) {
         }
     }
 }
-fn network(t: &mut Table, s: &Snapshot, tab: usize) {
-    match tab {
-        0 | 3 => {
+fn network(t: &mut Table, s: &Snapshot, kind: &str) {
+    match kind {
+        "Sockets" | "Listeners" => {
             t.columns(&[
-                ("APP", 16),
+                ("App", 16),
                 ("PID", 8),
-                ("NET", 6),
-                ("REMOTE", 24),
-                ("STATE", 14),
-                ("↑ TX", 10),
-                ("↓ RX", 10),
-                ("LOCAL", 22),
-                ("AGE", 10),
+                ("Type", 6),
+                ("Remote", 24),
+                ("State", 14),
+                ("Tx", 10),
+                ("Rx", 10),
+                ("Local", 22),
+                ("Age", 10),
             ]);
             for (index, c) in s.connections.iter().enumerate() {
                 let listener = matches!(c.state.as_str(), "LISTEN" | "UNCONN");
-                if (tab == 3) != listener {
+                if (kind == "Listeners") != listener {
                     continue;
                 }
                 let r = t.add(
@@ -567,34 +578,34 @@ fn network(t: &mut Table, s: &Snapshot, tab: usize) {
                 );
                 r.subject = Subject::Connection(index);
             }
-            if tab == 3 {
-                t.headings[3] = "BIND ADDRESS";
-                t.headings[7] = "PEER";
+            if kind == "Listeners" {
+                t.headings[3] = "Address";
+                t.headings[7] = "Peer";
             }
         }
-        1 | 4 => {
-            if tab == 1 {
+        "Interfaces" | "Packets" => {
+            if kind == "Interfaces" {
                 t.columns(&[
-                    ("INTERFACE", 18),
-                    ("↓ RX", 12),
-                    ("↑ TX", 12),
-                    ("RECEIVED", 12),
-                    ("SENT", 12),
-                    ("DROPS", 10),
-                    ("ERRORS", 10),
+                    ("Interface", 18),
+                    ("Rx", 12),
+                    ("Tx", 12),
+                    ("Received", 12),
+                    ("Sent", 12),
+                    ("Drops", 10),
+                    ("Errors", 10),
                 ]);
             } else {
                 t.columns(&[
-                    ("INTERFACE", 18),
-                    ("RX PACKETS", 16),
-                    ("TX PACKETS", 16),
-                    ("DROPS", 12),
-                    ("ERRORS", 12),
+                    ("Interface", 18),
+                    ("Rx packets", 16),
+                    ("Tx packets", 16),
+                    ("Drops", 12),
+                    ("Errors", 12),
                 ]);
             }
             for i in &s.interfaces {
                 let mut cells = vec![i.name.clone()];
-                if tab == 1 {
+                if kind == "Interfaces" {
                     cells.extend([rate(i.rx_bps), rate(i.tx_bps), bytes(i.rx), bytes(i.tx)]);
                 } else {
                     cells.extend([i.rx_packets.to_string(), i.tx_packets.to_string()]);
@@ -603,8 +614,8 @@ fn network(t: &mut Table, s: &Snapshot, tab: usize) {
                 t.add(cells, Blue);
             }
         }
-        2 => {
-            t.columns(&[("REMOTE HOST", 35), ("SOCKETS", 10), ("APPLICATIONS", 28)]);
+        "Hosts" => {
+            t.columns(&[("Host", 35), ("Sockets", 10), ("Apps", 28)]);
             let mut hosts = BTreeMap::<String, (usize, std::collections::BTreeSet<&str>)>::new();
             for c in &s.connections {
                 if matches!(c.state.as_str(), "LISTEN" | "UNCONN") {
@@ -631,7 +642,7 @@ fn network(t: &mut Table, s: &Snapshot, tab: usize) {
             }
         }
         _ => {
-            t.columns(&[("DIAGNOSTIC", 32), ("VALUE / LIMITATION", 42)]);
+            t.columns(&[("Diagnostic", 32), ("Value", 42)]);
             for m in &s.system {
                 if m.name.starts_with("Network") {
                     t.metric(&m.name, m.value.clone());
@@ -648,18 +659,8 @@ fn network(t: &mut Table, s: &Snapshot, tab: usize) {
         }
     }
 }
-fn hardware(t: &mut Table, h: &Hardware, tab: usize) {
-    if tab == 2 {
-        t.metric_rows(&h.sensors);
-        return;
-    }
-    t.columns(&[("RESOURCE", 25), ("READING", 36)]);
-    if tab == 1 {
-        for (i, &v) in h.cores.iter().enumerate() {
-            t.metric(&format!("CPU {i:02}"), pct(Some(v)));
-        }
-        return;
-    }
+fn hardware(t: &mut Table, h: &Hardware) {
+    t.columns(&[("Resource", 25), ("Reading", 36)]);
     t.metric(
         "Total CPU",
         format!(
@@ -712,55 +713,24 @@ fn hardware(t: &mut Table, h: &Hardware, tab: usize) {
 impl App {
     pub(super) fn table(&self) -> Table {
         let mut t = Table {
-            empty: "No observations · check coverage [?]",
+            empty: "Nothing seen yet",
             ..Default::default()
         };
         let s = &self.update.snapshot;
         let e = &self.update.events;
         let tab = self.tab;
-        match self.page {
-            0 | 1 => process_table(&mut t, s, tab, self.sort, self.reverse),
-            2 => match tab {
-                0 => privacy(&mut t, s, e),
-                1 => t.events(e, "privacy", "", &[]),
-                _ => t.sources(s),
-            },
-            3 if tab == 6 => t.events(e, "network", "", &[]),
-            3 => network(&mut t, s, tab),
-            4 => hardware(&mut t, &s.hardware, tab),
-            5 => match tab {
-                0 => t.metric_rows(&s.system),
-                1 => t.events(e, "system", "", &[]),
-                2 => t.events(e, "log", "", &[]),
-                _ => t.sources(s),
-            },
-            6 => t.events(
-                e,
-                if tab == 0 {
-                    ""
-                } else {
-                    [
-                        "",
-                        "privacy",
-                        "network",
-                        "process",
-                        "system",
-                        "monitoring",
-                        "log",
-                    ][tab]
-                },
-                "",
-                &[],
-            ),
-            7 => t.events(
-                e,
-                "detection",
-                ["", "notice", "warning", "critical"][tab],
-                &self.dismissed,
-            ),
-            8 if tab == 2 => t.sources(s),
-            8 => self.settings_rows(&mut t),
-            _ => unreachable!(),
+        match (self.page, tab) {
+            (PROCESSES, _) => process_table(&mut t, s, tab, self.sort, self.reverse),
+            (TABLES, 0..=4 | 8) => network(&mut t, s, tabs(TABLES)[tab]),
+            (TABLES, 5) => privacy(&mut t, s, e),
+            (TABLES, 6) => hardware(&mut t, &s.hardware),
+            (TABLES, _) => t.metric_rows(&s.system),
+            (HISTORY, 0) => t.events(e, "", &[]),
+            (HISTORY, 1) => t.events(e, "detection", &self.dismissed),
+            (HISTORY, _) => t.events(e, &tabs(HISTORY)[tab].to_lowercase(), &[]),
+            (SETTINGS, 2) => t.sources(s),
+            (SETTINGS, _) => self.settings_rows(&mut t),
+            _ => (),
         }
         if !self.query.is_empty() {
             let query = self.query.to_lowercase();
@@ -779,7 +749,7 @@ impl App {
     }
     fn settings_rows(&self, t: &mut Table) {
         let cfg = &self.update.cfg;
-        t.columns(&[("SETTING", 28), ("VALUE", 16), ("SCOPE", 48)]);
+        t.columns(&[("Setting", 28), ("Value", 16), ("Scope", 48)]);
         if self.tab == 1 {
             let path = config::db_path();
             t.metric("Database", path.display().to_string());

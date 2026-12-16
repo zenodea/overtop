@@ -29,6 +29,8 @@ pub(super) struct Input {
     bytes: Vec<u8>,
     escape: Option<Instant>,
     pasting: bool,
+    /// Colour reports from the terminal, without their escape bytes.
+    pub(super) replies: Vec<String>,
 }
 
 impl Input {
@@ -49,8 +51,11 @@ impl Input {
                 let remaining = Duration::from_millis(35).saturating_sub(elapsed);
                 if remaining.is_zero() {
                     self.escape = None;
+                    // A report that never finished is not a key press.
+                    let key = (!self.bytes.starts_with(b"\x1b]") || self.bytes.len() == 2)
+                        .then_some(Key::Esc);
                     self.bytes.clear();
-                    return Ok(Some(Key::Esc));
+                    return Ok(key);
                 }
                 wait = wait.min(remaining);
             }
@@ -82,6 +87,11 @@ impl Input {
             let (count, key) = decode(&self.bytes)?;
             self.escape = None;
             self.pasting = &self.bytes[..count] == b"\x1b[200~";
+            if let Some(report) = self.bytes[..count].strip_prefix(b"\x1b]") {
+                let text = String::from_utf8_lossy(report);
+                self.replies
+                    .push(text.trim_end_matches(['\x07', '\x1b', '\\']).into());
+            }
             self.bytes.drain(..count);
             if key.is_some() {
                 return key;
@@ -106,6 +116,20 @@ fn decode(bytes: &[u8]) -> Option<(usize, Option<Key>)> {
             }
             let count = end + 3;
             return Some((count, sequence(&bytes[2..count])));
+        }
+        // A report starts with a number. Anything else is Alt-] and means nothing here.
+        27 if *bytes.get(1)? == b']' => {
+            if !bytes.get(2)?.is_ascii_digit() {
+                return Some((2, None));
+            }
+            return match bytes[2..].iter().position(|b| *b < 32).map(|i| i + 2) {
+                Some(end) if bytes[end] == 7 => Some((end + 1, None)),
+                Some(end) if bytes[end] == 27 => (*bytes.get(end + 1)? == b'\\')
+                    .then_some((end + 2, None))
+                    .or(Some((end, None))),
+                Some(end) => Some((end, None)), // cut short by a control key
+                None => (bytes.len() > 256).then_some((bytes.len(), None)),
+            };
         }
         27 => Esc,
         8 | 127 => Backspace,
@@ -179,6 +203,23 @@ mod tests {
         let mut input = Input::default();
         input.bytes.extend_from_slice(b"\x1b[1;\x03\xf0\x03");
         assert_eq!(input.next(), Some(Ctrl('c')));
+        assert_eq!(input.next(), Some(Ctrl('c')));
+    }
+
+    #[test]
+    fn colour_reports_never_become_keys() {
+        let mut input = Input::default();
+        input.bytes.extend_from_slice(
+            b"j\x1b]11;rgb:1616/1616/1616\x1b\\k\x1b]4;1;rgb:ee/53/96\x07\x1b]4;2",
+        );
+        for key in [Some(Char('j')), Some(Char('k')), None] {
+            assert_eq!(input.next(), key);
+        }
+        assert_eq!(input.replies, ["11;rgb:1616/1616/1616", "4;1;rgb:ee/53/96"]);
+        input.bytes.extend_from_slice(b";rgb:1/2/3\x07q");
+        assert_eq!(input.next(), Some(Char('q')));
+        input.bytes.extend_from_slice(b"\x1b]q\x1b]11;rgb\x03");
+        assert_eq!(input.next(), Some(Char('q')));
         assert_eq!(input.next(), Some(Ctrl('c')));
     }
 

@@ -4,12 +4,12 @@ use std::cmp::Ordering;
 
 pub(super) fn keys(tab: usize) -> &'static [char] {
     match tab {
-        // prOcess, pId, cPu, raM, Gpu, Up, Access, useR, statE
-        0 => &['o', 'i', 'p', 'm', 'g', 'u', 'a', 'r', 'e'],
-        // eXecutable, couNt. Groups have no individual user or state.
-        1 => &['x', 'n', 'p', 'm', 'g', 'u', 'a'],
-        // prOcess, pId, Read, Write, Down, Up, threAds, Nice
-        3 => &['o', 'i', 'r', 'w', 'd', 'u', 'a', 'n'],
+        // Process, pId, Cpu, Memory, gpU, Tx, Devices, usEr, State
+        0 => &['P', 'I', 'C', 'M', 'U', 'T', 'D', 'e', 'S'],
+        // App, cOunt. Groups have no individual user or state.
+        1 => &['A', 'o', 'C', 'M', 'U', 'T', 'D'],
+        // Process, pId, Read, Write, rX, Tx, thrEads, Nice
+        3 => &['P', 'I', 'R', 'W', 'x', 'T', 'e', 'N'],
         _ => &[], // Tree preserves parent/child order.
     }
 }

@@ -1,6 +1,5 @@
 //! Scrub timestamps only. The live ring keeps rolling; Enter rechecks the exact sample.
 use super::*;
-use crate::terminal::width;
 use render::{frame, line};
 
 struct Samples {
@@ -63,7 +62,7 @@ impl App {
         let target = if forward {
             samples
                 .edge(at.saturating_add(1), i64::MAX, false)?
-                .ok_or("At most recent sample · L returns to live")?
+                .ok_or("At most recent sample · Space returns to live")?
         } else {
             samples
                 .edge(0, at.saturating_sub(1), true)?
@@ -102,7 +101,7 @@ impl App {
         };
         match key {
             Key::Esc => (),
-            Key::Char('L') => self.back_live(),
+            Key::Char(' ') => self.back_live(),
             Key::Enter => return self.jump_exact(timeline.at, timeline.samples.db.as_ref()),
             _ => {
                 timeline.seek(key)?;
@@ -124,11 +123,11 @@ impl Timeline {
             .edge(first, target.min(last), true)?
             .unwrap_or(first);
         let title = match event {
-            Some(t) if t < first => "TIMELINE  /  Event predates history".into(),
-            Some(t) if t > at => format!("TIMELINE  /  {} before event", age(t - at)),
-            Some(_) => "TIMELINE  /  Selected event".into(),
-            None if current != at => "TIMELINE  /  View no longer available".into(),
-            None => "TIMELINE".into(),
+            Some(t) if t < first => "Timeline · Event predates history".into(),
+            Some(t) if t > at => format!("Timeline · {} before event", age(t - at)),
+            Some(_) => "Timeline · Selected event".into(),
+            None if current != at => "Timeline · View no longer available".into(),
+            None => "Timeline".into(),
         };
         Ok(Self {
             samples,
@@ -179,7 +178,7 @@ impl Timeline {
             && at != self.at
         {
             self.at = at;
-            self.title = "TIMELINE".into();
+            self.title = "Timeline".into();
         }
         Ok(())
     }
@@ -202,7 +201,7 @@ impl Timeline {
         frame(c, left, top, outer, 8, &self.title);
         let stamp = |at| {
             if at == 0 {
-                "1970-01-01 00:00:00 UTC".into()
+                "1970-01-01 00:00:00".into()
             } else {
                 timestamp(at)
             }
@@ -239,10 +238,9 @@ impl Timeline {
             c.put(x + cursor, y, "◆", Warn);
             c.put(x + cursor + 1, y, &"─".repeat(n - cursor - 1), Dim);
             let first = stamp(self.first);
-            let last = stamp(self.last);
-            let right = last.trim_end_matches(" UTC");
-            line(c, x, y + 1, n / 2 - 1, first.trim_end_matches(" UTC"), Dim);
-            c.put(x + n - width(right), y + 1, right, Dim);
+            let right = stamp(self.last);
+            line(c, x, y + 1, n / 2 - 1, &first, Dim);
+            c.put(x + n - width(&right), y + 1, &right, Dim);
         }
         let mut keys = |row, keys: &[(&str, &str)]| {
             let used: usize = keys.iter().map(|(k, v)| width(k) + 1 + width(v)).sum();
@@ -257,7 +255,7 @@ impl Timeline {
         if self.first == self.last {
             keys(
                 top + 5,
-                &[("Enter", "View"), ("Esc", "Cancel"), ("L", "Live")],
+                &[("Enter", "View"), ("Esc", "Cancel"), ("Space", "Live")],
             );
             return;
         }
@@ -275,7 +273,7 @@ impl Timeline {
                 ("Click", "Seek"),
                 ("Enter", "View"),
                 ("Esc", "Cancel"),
-                ("L", "Live"),
+                ("Space", "Live"),
             ],
         );
     }
@@ -349,12 +347,11 @@ mod tests {
             let text = c.plain();
             for item in [
                 "Dashboard",
-                "TIMELINE",
+                "Timeline",
                 "◆",
-                "UTC",
                 "Enter View",
                 "Esc Cancel",
-                "L Live",
+                "Space Live",
             ] {
                 assert!(text.contains(item), "{text}");
             }
@@ -381,7 +378,7 @@ mod tests {
         let mut c = Canvas::new(52, 13);
         t.draw(&mut c, 52, 13);
         assert!(c.plain().contains("Only sample"));
-        assert!(c.plain().contains("1970-01-01 00:00:00 UTC"));
+        assert!(c.plain().contains("1970-01-01 00:00:00"));
         assert!(c.plain().contains("Event predates history"));
         for key in [Left, PageUp, Right, PageDown, Click(10, 4)] {
             t.seek(key).unwrap();
@@ -400,7 +397,7 @@ mod tests {
             persistent: false,
             cfg: Settings::default(),
         };
-        let mut a = App::new(update(100));
+        let mut a = App::new(update(100), 0.);
         a.accept(update(200));
         let timeline = || Some(Timeline::new(samples(&[100, 200]), 200, None).unwrap());
         a.timeline = timeline();
@@ -417,7 +414,7 @@ mod tests {
         assert_eq!(a.update.snapshot.at, 100);
         assert!(a.mode == Mode::Past && a.timeline.is_none());
         a.timeline = timeline();
-        a.timeline_key(Char('L')).unwrap();
+        a.timeline_key(Char(' ')).unwrap();
         assert_eq!(a.update.snapshot.at, 300);
         assert!(a.mode == Mode::Live && a.timeline.is_none());
     }
