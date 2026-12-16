@@ -1,9 +1,12 @@
 //! Shared time cursor, navigation and inspector. Collectors run off the terminal thread.
 mod data;
+mod inspector;
+mod motion;
 mod render;
+mod table;
 #[cfg(test)]
 mod tests;
-use self::{data::*, render::chart};
+use self::{data::*, inspector::Dialog};
 use crate::{
     actions, config,
     model::*,
@@ -11,18 +14,16 @@ use crate::{
     store::Store,
     terminal::{Canvas, Key, Style, Style::*, Terminal},
 };
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Live,
     Frozen,
     Past,
-}
-struct Dialog {
-    title: String,
-    lines: Vec<String>,
-    scroll: usize,
 }
 enum Prompt {
     Filter,
@@ -114,6 +115,7 @@ impl App {
         }
         if self.mode == Mode::Live {
             self.update = latest;
+            self.refresh_socket();
         } else {
             self.pending = Some(latest);
         }
@@ -124,13 +126,6 @@ impl App {
         self.index = 0;
         self.query.clear();
         self.dialog = None;
-    }
-    fn pop(&mut self, title: impl Into<String>, lines: Vec<String>) {
-        self.dialog = Some(Dialog {
-            title: title.into(),
-            lines,
-            scroll: 0,
-        });
     }
     fn ask(&mut self, p: Prompt) {
         self.input.clear();
@@ -336,7 +331,11 @@ impl App {
         Ok(())
     }
     fn inspect(&mut self) -> Result<(), String> {
-        let Some(row) = self.current() else {
+        let table = self.table();
+        let Some(row) = table
+            .rows
+            .get(self.index.min(table.rows.len().saturating_sub(1)))
+        else {
             return Ok(());
         };
         if self.page == 8 && self.tab == 0 {
@@ -350,99 +349,7 @@ impl App {
             self.ask(Prompt::Clear(row.cells[1].clone()));
             return Ok(());
         }
-        if let Some(p) = row.pid.and_then(|pid| self.update.snapshot.process(pid)) {
-            let s = &self.update.snapshot;
-            let mut lines = vec![
-                p.exe.clone(),
-                format!(
-                    "UID {} · parent {} · state {} · {} threads · nice {}",
-                    p.user, p.ppid, p.state, p.threads, p.nice
-                ),
-                format!(
-                    "Started {}  ·  {}",
-                    timestamp(p.start),
-                    if p.start > 0 {
-                        age(s.at - p.start)
-                    } else {
-                        dash()
-                    }
-                ),
-                "RESOURCE HISTORY  /  RECENT SAMPLES".into(),
-            ];
-            let lookup = |snap: &Snapshot| {
-                snap.process(p.pid)
-                    .filter(|old| old.start == p.start)
-                    .cloned()
-            };
-            let hist = |f: fn(&Process) -> Option<f64>| {
-                chart(self, 26, |sample| lookup(sample).as_ref().and_then(f), None)
-            };
-            lines.extend([
-                format!("CPU  {:>9}   {}", pct(p.cpu), hist(|p| p.cpu)),
-                format!("GPU  {:>9}   {}", pct(p.gpu), hist(|p| p.gpu)),
-                format!(
-                    "RAM  {:>9}   {}",
-                    bytes(p.ram),
-                    hist(|p| Some(p.ram as f64))
-                ),
-                format!("VRAM {} · virtual {}", size(p.vram), bytes(p.virtual_mem)),
-                format!(
-                    "Disk  ↓ {}  ↑ {}    Network  ↓ {}  ↑ {}",
-                    rate(p.read_bps),
-                    rate(p.write_bps),
-                    rate(p.rx_bps),
-                    rate(p.tx_bps)
-                ),
-                "ACCESS  /  CONNECTIONS".into(),
-            ]);
-            for a in s.access.iter().filter(|a| a.pid == Some(p.pid)) {
-                lines.push(format!(
-                    "{} · {} · {} · {} · {}",
-                    a.resource,
-                    a.status,
-                    a.device,
-                    a.source,
-                    age(s.at - a.since)
-                ));
-            }
-            for con in s
-                .connections
-                .iter()
-                .filter(|c| c.pid == Some(p.pid))
-                .take(30)
-            {
-                lines.push(format!(
-                    "{} {} → {}  {}",
-                    con.protocol, con.local, con.remote, con.state
-                ));
-            }
-            lines.push("RECENT EVENTS".into());
-            for event in self
-                .update
-                .events
-                .iter()
-                .filter(|e| e.pid == Some(p.pid) && e.start == p.start)
-                .take(15)
-            {
-                lines.push(format!("{} · {}", timestamp(event.at), event.title));
-            }
-            if self.check_live().is_ok() {
-                lines.push("LIVE METADATA  /  OPEN FILES".into());
-                match actions::details(p) {
-                    Ok(metrics) => {
-                        lines.extend(metrics.iter().map(|m| format!("{}   {}", m.name, m.value)))
-                    }
-                    Err(e) => lines.push(e),
-                }
-            }
-            self.pop(format!("{}  /  PID {}", p.name, p.pid), lines);
-        } else {
-            let mut lines = row.details;
-            if lines.is_empty() {
-                lines = row.cells.clone();
-            }
-            self.pop(row.cells[0].clone(), lines);
-        }
+        self.dialog = Some(self.describe(row, &table.headings));
         Ok(())
     }
     fn handle(&mut self, key: Key) -> Result<bool, String> {
@@ -472,9 +379,11 @@ impl App {
             match key {
                 Esc | Enter => self.dialog = None,
                 Char('q') => return Ok(true),
-                Down | Char('j') | ScrollDown => d.scroll = (d.scroll + 1).min(d.lines.len()),
+                Down | Char('j') | ScrollDown => d.scroll = (d.scroll + 1).min(d.max_scroll),
                 Up | Char('k') | ScrollUp => d.scroll = d.scroll.saturating_sub(1),
-                PageDown => d.scroll = (d.scroll + 10).min(d.lines.len()),
+                Home => d.scroll = 0,
+                End => d.scroll = d.max_scroll,
+                PageDown => d.scroll = (d.scroll + 10).min(d.max_scroll),
                 PageUp => d.scroll = d.scroll.saturating_sub(10),
                 _ => {}
             }
@@ -552,28 +461,7 @@ impl App {
             }
             PageUp => self.index = self.index.saturating_sub(10),
             Home => self.index = 0,
-            Char('?') => self.pop(
-                "OVERTOP  /  KEYBOARD",
-                vec![
-                    "1–9   Open page · Tab / ← →   Sections · j k   Move".into(),
-                    "Enter  Inspect / change setting     Esc  Close / clear filter".into(),
-                    "/      Filter current window      s  Cycle process sort".into(),
-                    "!      Process action · must retype PID to confirm".into(),
-                    "d      Dismiss finding for this session only".into(),
-                    "t      Jump to time or selected event · e.g. 5m, 1h, Unix seconds".into(),
-                    "Space  Freeze · ← →  Step samples · L  Live · q  Exit".into(),
-                    "c      Coverage: what is actually visible on this machine".into(),
-                    "READING THE DASHBOARD".into(),
-                    "Session only = no background writer. Use overtop daemon for persistence."
-                        .into(),
-                    "Times UTC. — means unknown. B, K, M and G use powers of 1024.".into(),
-                    "Graphs show recent samples; transfer scales follow recent peaks.".into(),
-                    "Open = device handle, not proof of recording. Partial = some paths invisible."
-                        .into(),
-                    "Traffic overlapping capture does not establish what was transmitted.".into(),
-                    "History shows a bounded recent window. Use the CLI for older records.".into(),
-                ],
-            ),
+            Char('?') => self.dialog = Some(Dialog::help()),
             _ => {}
         }
         Ok(false)
@@ -606,12 +494,25 @@ pub fn run() -> Result<(), String> {
     let mut app = None::<App>;
     let mut dirty = true;
     let mut previous = (0, 0);
+    let mut scene = Canvas::new(0, 0);
+    let mut transition: Option<Instant> = None;
     let colors = std::env::var_os("NO_COLOR").is_none();
     loop {
         match updates.try_recv() {
             Ok(result) => {
                 match (&mut app, result) {
-                    (Some(state), Ok(update)) => state.accept(update),
+                    (Some(state), Ok(update)) => {
+                        let animate = state.mode == Mode::Live
+                            && state.dialog.is_none()
+                            && state.prompt.is_none()
+                            && (state.page == 0
+                                || (state.page == 4 && state.tab == 1 && state.query.is_empty()))
+                            && state.update.snapshot.at != update.snapshot.at;
+                        state.accept(update);
+                        if animate {
+                            transition = Some(Instant::now());
+                        }
+                    }
                     (None, Ok(update)) => app = Some(App::new(update)),
                     (Some(state), Err(e)) => state.error = e,
                     (None, Err(e)) => return Err(e),
@@ -624,30 +525,56 @@ pub fn run() -> Result<(), String> {
             Err(_) => {}
         }
         let (w, h) = terminal.size();
-        if dirty || previous != (w, h) {
-            let (canvas, color) = if let Some(state) = &app {
-                (state.render(w, h), state.update.cfg.color)
-            } else {
-                let mut c = Canvas::new(w, h);
-                c.put(1, 0, "◈ OVERTOP   ·   Sampling local sources…", Accent);
-                (c, true)
-            };
-            terminal
-                .draw(&canvas, color && colors)
-                .map_err(|e| e.to_string())?;
+        if previous != (w, h) {
+            dirty = true;
+            transition = None;
             previous = (w, h);
+        }
+        let tick = Instant::now();
+        // Reuse the last layout during motion: never rebuild or re-sort a table per frame.
+        if dirty || transition.is_some() {
+            let mut color = colors;
+            if let Some(state) = &mut app {
+                color &= state.update.cfg.color;
+                if dirty {
+                    scene = state.render(w, h);
+                }
+                let duration = if state.dialog.is_some() { 0.16 } else { 0.26 };
+                let t = transition.map_or(1., |start| {
+                    (tick.duration_since(start).as_secs_f64() / duration).min(1.)
+                });
+                if t >= 1. {
+                    transition = None;
+                }
+                if let Some(dialog) = &state.dialog {
+                    if w >= 52 && h >= 13 {
+                        dialog.highlight(&mut scene, t);
+                    }
+                } else {
+                    motion::paint(state, &mut scene, w, h, t);
+                }
+            } else {
+                scene = Canvas::new(w, h);
+                scene.put(1, 0, "◈ OVERTOP   ·   Sampling local sources…", Accent);
+            }
+            terminal.draw(&scene, color).map_err(|e| e.to_string())?;
             dirty = false;
         }
-        if let Some(key) = terminal
-            .poll(Duration::from_millis(100))
-            .map_err(|e| e.to_string())?
-        {
+        let wait = if transition.is_some() {
+            Duration::from_millis(20).saturating_sub(tick.elapsed())
+        } else {
+            Duration::from_millis(100)
+        };
+        if let Some(key) = terminal.poll(wait).map_err(|e| e.to_string())? {
             if let Some(state) = &mut app {
+                let had_dialog = state.dialog.is_some();
                 match state.handle(key) {
                     Ok(true) => break,
                     Err(e) => state.message = e,
                     _ => {}
                 }
+                // Input takes priority; only a newly opened inspector starts another animation.
+                transition = (!had_dialog && state.dialog.is_some()).then(Instant::now);
                 dirty = true;
             } else if matches!(key, Key::Ctrl('c') | Key::Char('q')) {
                 break;

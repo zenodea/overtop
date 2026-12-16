@@ -107,6 +107,39 @@ pub fn clip(text: &str, mut width: usize) -> String {
     out
 }
 
+/// Use the same sanitized glyphs as the cell writer. Never split a wide or joined glyph.
+pub(crate) fn wrap(text: &str, cols: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for (glyph, n) in glyphs(text) {
+        if used + n > cols && used != 0 {
+            if glyph != " "
+                && let Some(split) = line.rfind(' ').filter(|&i| i > 0)
+            {
+                let tail = line.split_off(split + 1);
+                line.pop();
+                lines.push(line);
+                line = tail;
+                used = width(&line);
+            }
+            if used + n > cols {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            if glyph == " " {
+                continue;
+            }
+        }
+        line.push_str(glyph);
+        used += n;
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 // A single string per frame avoids allocating a String per cell. Empty slices mark
 // the trailing half of a wide glyph; the initial space is shared by blank cells.
 #[derive(Clone, Copy)]
@@ -165,6 +198,16 @@ impl Canvas {
                 row[x + 1] = Cell { len: 0, ..BLANK };
             }
             x += cols;
+        }
+    }
+
+    pub(crate) fn dim(&mut self) {
+        for cell in &mut self.cells {
+            cell.style = if cell.len == 0 || &self.text[cell.start..cell.start + cell.len] == " " {
+                Style::Normal
+            } else {
+                Style::Dim
+            };
         }
     }
 

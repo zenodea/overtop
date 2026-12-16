@@ -1,19 +1,16 @@
 use super::*;
 use crate::terminal::{clip, width};
 
-fn fit(s: &str, n: usize) -> String {
-    if width(s) <= n {
-        s.into()
+pub(super) fn line(c: &mut Canvas, x: usize, y: usize, n: usize, text: &str, style: Style) {
+    if width(text) <= n {
+        c.put(x, y, text, style);
     } else if n < 3 {
-        clip(s, n)
+        c.put(x, y, &clip(text, n), style);
     } else {
-        format!("{}…", clip(s, n - 1))
+        c.put(x, y, &format!("{}…", clip(text, n - 1)), style);
     }
 }
-fn line(c: &mut Canvas, x: usize, y: usize, n: usize, text: &str, style: Style) {
-    c.put(x, y, &fit(text, n), style);
-}
-fn frame(c: &mut Canvas, x: usize, y: usize, w: usize, h: usize, title: &str) {
+pub(super) fn frame(c: &mut Canvas, x: usize, y: usize, w: usize, h: usize, title: &str) {
     if w < 5 || h < 2 {
         return;
     }
@@ -26,7 +23,7 @@ fn frame(c: &mut Canvas, x: usize, y: usize, w: usize, h: usize, title: &str) {
     }
     line(c, x + 2, y, w - 4, &format!(" {title} "), Bold);
 }
-fn spark(values: &[Option<f64>], n: usize, fixed: Option<f64>) -> String {
+pub(super) fn spark(values: &[Option<f64>], n: usize, fixed: Option<f64>) -> String {
     const SCALE: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let v = &values[values.len().saturating_sub(n)..];
     let max = fixed.unwrap_or_else(|| v.iter().flatten().copied().fold(1., f64::max));
@@ -44,98 +41,21 @@ pub(super) fn chart(
     metric: impl Fn(&Snapshot) -> Option<f64>,
     max: Option<f64>,
 ) -> String {
-    let values: Vec<_> = a
+    let mut values: Vec<_> = a
         .archive
         .iter()
         .chain(a.frames.iter())
+        .rev()
         .filter(|s| s.at <= a.update.snapshot.at)
+        .take(n)
         .map(metric)
         .collect();
+    values.reverse();
     spark(&values, n, max)
 }
-fn draw_table(
-    c: &mut Canvas,
-    t: &Table,
-    w: usize,
-    top: usize,
-    bottom: usize,
-    selected: usize,
-    title: &str,
-) {
-    if bottom <= top + 3 {
-        return;
-    }
-    frame(c, 0, top, w, bottom - top, title);
-    let count = t.rows.len();
-    let sel = selected.min(count.saturating_sub(1));
-    if count > 0 {
-        let detail = format!(" {} / {} ", sel + 1, count);
-        if width(title) + detail.len() + 10 < w {
-            c.put(w - detail.len() - 2, top, &detail, Dim);
-        }
-    }
-    let height = bottom - top - 3;
-    let start = sel
-        .saturating_sub(height / 2)
-        .min(count.saturating_sub(height));
-    let mut columns = t.widths.clone();
-    let available = w - 6;
-    let total: usize = columns.iter().sum();
-    if total < available && !columns.is_empty() {
-        let which = if t.headings.first() == Some(&"UTC") {
-            3
-        } else if t.headings.len() < 4 {
-            columns.len() - 1
-        } else {
-            0
-        };
-        columns[which] += available - total;
-    }
-    let mut x = 4;
-    for (i, &field) in t.headings.iter().enumerate() {
-        if x + 3 >= w - 2 {
-            break;
-        }
-        let n = columns[i].min(w - 2 - x);
-        line(c, x, top + 1, n.saturating_sub(1), field, Dim);
-        x += n;
-    }
-    for (j, r) in t.rows.iter().skip(start).take(height).enumerate() {
-        let y = top + j + 2;
-        let active = j + start == sel;
-        if active {
-            c.put(1, y, &" ".repeat(w - 2), Selected);
-            c.put(2, y, "›", Selected);
-        }
-        let mut x = 4;
-        for (i, cell) in r.cells.iter().enumerate() {
-            if x + 2 >= w - 2 {
-                break;
-            }
-            let n = if i + 1 == r.cells.len() {
-                w - 2 - x
-            } else {
-                columns[i].min(w - 2 - x)
-            };
-            let style = if active {
-                Selected
-            } else if i == 0 || t.headings.get(i) == Some(&"LEVEL") {
-                r.style
-            } else if cell == "—" {
-                Dim
-            } else {
-                Normal
-            };
-            line(c, x, y, n.saturating_sub(1), cell, style);
-            x += n;
-        }
-    }
-    if count == 0 {
-        line(c, 4, top + 2, w - 7, t.empty, Dim);
-    }
-}
+
 impl App {
-    pub(super) fn render(&self, w: usize, h: usize) -> Canvas {
+    pub(super) fn render(&mut self, w: usize, h: usize) -> Canvas {
         let mut c = Canvas::new(w, h);
         if w < 52 || h < 13 {
             line(
@@ -149,7 +69,6 @@ impl App {
             return c;
         }
         self.header(&mut c, w);
-        let table = self.table();
         let top = if self.page == 0 {
             self.overview(&mut c, w, h)
         } else {
@@ -157,34 +76,27 @@ impl App {
         };
         let title = match self.page {
             0 | 1 if self.tab != 2 => format!(
-                "{}  /  {} ↓",
+                "{}  /  {} {}",
                 if self.page == 0 {
                     "PROCESSES"
                 } else {
                     tabs(1)[self.tab]
                 },
-                SORTS[self.sort]
+                SORTS[self.sort],
+                if self.sort >= 4 { "↑" } else { "↓" }
             ),
             6 => "EVENTS  /  recent window · UTC".into(),
             7 => "FINDINGS  /  Enter for evidence".into(),
             _ => tabs(self.page)[self.tab].to_uppercase(),
         };
-        draw_table(&mut c, &table, w, top, h - 2, self.index, &title);
-        if let Some(dialog) = &self.dialog {
-            draw_dialog(&mut c, w, h, dialog);
-        }
-        let footer = if self.dialog.is_some() {
-            "↑↓ Scroll   Esc Close   q Quit"
-        } else if self.page == 8 {
-            "↵ Change   Tab Section   ? Help   q Quit"
-        } else if self.page == 7 {
-            "↵ Inspect   d Dismiss   Tab Level   / Filter   ? Help   q Quit"
-        } else if self.page <= 1 {
-            "↵ Inspect   s Sort   / Filter   ! Actions   t Time   ? Help   q Quit"
-        } else {
-            "↵ Inspect   Tab Section   / Filter   t Time   ? Help   q Quit"
-        };
-        if let Some(prompt) = &self.prompt {
+        table::draw_table(&mut c, &self.table(), w, top, h - 2, self.index, &title);
+        if let Some(dialog) = &mut self.dialog {
+            dialog.draw(&mut c, w, h);
+            if !self.error.is_empty() {
+                line(&mut c, 1, h - 2, w - 2, &self.error, Bad);
+            }
+            shortcuts(&mut c, w, h, &[("↑↓", "Scroll"), ("Esc", "Close")]);
+        } else if let Some(prompt) = &self.prompt {
             line(&mut c, 1, h - 2, w - 2, &prompt.label(), Accent);
             line(&mut c, 1, h - 1, w - 2, &format!("› {}▎", self.input), Bold);
         } else {
@@ -209,9 +121,31 @@ impl App {
                 h - 2,
                 w - 2,
                 &status,
-                if !self.message.is_empty() { Warn } else { Dim },
+                if self.message.is_empty() { Dim } else { Warn },
             );
-            line(&mut c, 1, h - 1, w - 2, footer, Normal);
+            let keys: &[(&str, &str)] = match self.page {
+                8 => &[("↵", "Change"), ("Tab", "Section")],
+                7 => &[
+                    ("↵", "Inspect"),
+                    ("d", "Dismiss"),
+                    ("Tab", "Level"),
+                    ("/", "Filter"),
+                ],
+                0 | 1 => &[
+                    ("↵", "Inspect"),
+                    ("s", "Sort"),
+                    ("/", "Filter"),
+                    ("!", "Actions"),
+                    ("t", "Time"),
+                ],
+                _ => &[
+                    ("↵", "Inspect"),
+                    ("Tab", "Section"),
+                    ("/", "Filter"),
+                    ("t", "Time"),
+                ],
+            };
+            shortcuts(&mut c, w, h, keys);
         }
         c
     }
@@ -230,23 +164,24 @@ impl App {
         } else {
             format!("{} UTC", clock(s.at))
         };
-        let label = format!("{mode}  {stamp}");
+        let x = w.saturating_sub(width(&stamp) + 1);
+        let start = x.saturating_sub(width(mode) + 2);
         c.put(
-            w.saturating_sub(width(&label) + 1),
+            start,
             0,
-            &label,
+            mode,
             if self.mode == Mode::Live && self.error.is_empty() {
                 Good
             } else {
                 Warn
             },
         );
-        let gaps = s
-            .sources
-            .iter()
-            .filter(|x| matches!(x.state.as_str(), "partial" | "unavailable"))
-            .count();
-        if w > width(&label) + 41 && gaps > 0 {
+        c.put(x, 0, &stamp, Normal);
+        if start > 40
+            && s.sources
+                .iter()
+                .any(|v| matches!(v.state.as_str(), "partial" | "unavailable"))
+        {
             c.put(17, 0, "◐ Partial coverage [c]", Dim);
         }
         let full = w > PAGES.iter().map(|p| p.len() + 4).sum::<usize>();
@@ -262,7 +197,10 @@ impl App {
                 ["O", "P", "C", "N", "H", "S", "T", "D", "⚙"][i]
             };
             let text = format!(" {}{}{} ", i + 1, if full { " " } else { "" }, name);
-            c.put(x, 1, &text, if self.page == i { Selected } else { Dim });
+            c.put(x, 1, &text, if self.page == i { Selected } else { Normal });
+            if self.page != i {
+                c.put(x + 1, 1, &(i + 1).to_string(), Dim);
+            }
             x += width(&text);
         }
         c.put(0, 2, &"─".repeat(w), Dim);
@@ -286,7 +224,7 @@ impl App {
                 3,
                 w.saturating_sub(x),
                 &msg,
-                if i == self.tab { Selected } else { Dim },
+                if i == self.tab { Accent } else { Dim },
             );
             x += width(&msg) + 1;
         }
@@ -294,26 +232,8 @@ impl App {
     }
     fn overview(&self, c: &mut Canvas, w: usize, h: usize) -> usize {
         let s = &self.update.snapshot;
-        let hw = &s.hardware;
-        let stat = [
-            ("CPU", pct(hw.cpu), Blue),
-            (
-                "RAM",
-                format!("{}/{}", bytes(hw.ram_used), bytes(hw.ram_total)),
-                Purple,
-            ),
-            ("GPU", pct(hw.gpu), Accent),
-            ("↓", rate(total_net(s, false)), Good),
-            ("↑", rate(total_net(s, true)), Accent),
-        ];
+        let (stat, gap) = motion::stats(s, w);
         let mut x = 2;
-        let gap = (w.saturating_sub(
-            stat.iter()
-                .map(|(k, v, _)| width(k) + width(v) + 1)
-                .sum::<usize>()
-                + 4,
-        ) / 4)
-            .max(1);
         for (key, value, style) in stat {
             if x + width(key) + width(&value) + 1 > w {
                 break;
@@ -366,39 +286,7 @@ impl App {
             let x = left + 1;
             let n = w - x;
             frame(c, x, 4, n, rows + 2, "ACTIVITY  /  recent samples");
-            type Series = (
-                &'static str,
-                Style,
-                fn(&Snapshot) -> Option<f64>,
-                Option<f64>,
-            );
-            let charts: [Series; 5] = [
-                ("CPU", Blue, |s| s.hardware.cpu, Some(100.)),
-                (
-                    "RAM",
-                    Purple,
-                    |s| {
-                        (s.hardware.ram_total > 0).then(|| {
-                            s.hardware.ram_used as f64 * 100. / s.hardware.ram_total as f64
-                        })
-                    },
-                    Some(100.),
-                ),
-                ("GPU", Accent, |s| s.hardware.gpu, Some(100.)),
-                (
-                    "↓ RX",
-                    Good,
-                    |s| total_net(s, false).map(|v| v as f64),
-                    None,
-                ),
-                (
-                    "↑ TX",
-                    Accent,
-                    |s| total_net(s, true).map(|v| v as f64),
-                    None,
-                ),
-            ];
-            for (i, (label, style, metric, max)) in charts.iter().enumerate() {
+            for (i, (label, style, metric, max)) in motion::charts().into_iter().enumerate() {
                 c.put(x + 2, i + 5, label, Dim);
                 let value = metric(s);
                 let display = if max.is_some() {
@@ -406,8 +294,8 @@ impl App {
                 } else {
                     rate(value.map(|v| v as u64))
                 };
-                c.put(x + 8, 5 + i, &chart(self, n - 21, metric, *max), *style);
-                c.put(w - 2 - width(&display), 5 + i, &display, *style);
+                c.put(x + 8, 5 + i, &chart(self, n - 21, metric, max), style);
+                c.put(w - 2 - width(&display), 5 + i, &display, style);
             }
             if rows >= 6 {
                 line(
@@ -431,7 +319,7 @@ impl App {
                     n - 4,
                     &format!(
                         "Up {}  ·  {} findings",
-                        age(hw.uptime as i64),
+                        age(s.hardware.uptime as i64),
                         self.update
                             .events
                             .iter()
@@ -470,40 +358,19 @@ impl App {
         top
     }
 }
-fn draw_dialog(c: &mut Canvas, w: usize, h: usize, d: &Dialog) {
-    let n = w.saturating_sub(4).min(110);
-    let left = (w - n) / 2;
-    let mut lines = Vec::new();
-    for text in &d.lines {
-        let mut buf = String::new();
-        let mut len = 0;
-        for ch in text.chars().take(3000) {
-            let add = width(ch.encode_utf8(&mut [0; 4]));
-            if len + add > n - 6 {
-                lines.push(std::mem::take(&mut buf));
-                len = 0;
-            }
-            len += add;
-            buf.push(ch);
+fn shortcuts(c: &mut Canvas, w: usize, h: usize, keys: &[(&str, &str)]) {
+    let mut x = 1;
+    for &(key, name) in keys {
+        if x + width(key) + width(name) + 1 > w - 17 {
+            break;
         }
-        lines.push(buf);
+        c.put(x, h - 1, key, Accent);
+        x += width(key) + 1;
+        c.put(x, h - 1, name, Normal);
+        x += width(name) + 3;
     }
-    let height = (lines.len() + 2).min(h - 5);
-    let top = (h - 2 - height) / 2;
-    for y in top..top + height {
-        c.put(left, y, &" ".repeat(n), Normal);
-    }
-    frame(c, left, top, n, height, &d.title);
-    let start = d.scroll.min(lines.len().saturating_sub(height - 2));
-    for (i, text) in lines.iter().skip(start).take(height - 2).enumerate() {
-        let style = if !text.is_empty() && text.chars().all(|c| !c.is_lowercase()) {
-            Accent
-        } else {
-            Normal
-        };
-        line(c, left + 3, top + 1 + i, n - 6, text, style);
-    }
-    if height < lines.len() + 2 {
-        c.put(left + n - 15, top + height - 1, " ↑↓ scroll ", Dim);
-    }
+    c.put(w - 16, h - 1, "?", Accent);
+    c.put(w - 14, h - 1, "Help", Normal);
+    c.put(w - 8, h - 1, "q", Accent);
+    c.put(w - 6, h - 1, "Quit", Normal);
 }

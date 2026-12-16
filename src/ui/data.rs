@@ -146,19 +146,13 @@ pub(super) fn last_access<'a>(events: &'a [Event], resource: &str) -> Option<&'a
             && e.resource == resource
     })
 }
-fn event_lines(e: &Event) -> Vec<String> {
-    vec![
-        format!("{}  ·  {}  ·  {}", timestamp(e.at), e.kind, e.level),
-        e.title.clone(),
-        e.detail.clone(),
-        format!("{}  {}  {}", e.resource, e.action, e.app),
-        format!(
-            "PID {}  ·  Process start {}",
-            e.pid.map(|n| n.to_string()).unwrap_or_else(dash),
-            timestamp(e.start)
-        ),
-        format!("Sample time  {}", e.at),
-    ]
+// Indices refer to the same sample used to build the table. Only format the opened inspector.
+pub(super) enum Subject {
+    Cells,
+    Group(String, Vec<u32>),
+    Event(usize),
+    Access(Option<usize>),
+    Connection(usize),
 }
 
 #[derive(Default)]
@@ -172,7 +166,7 @@ pub(super) struct Row {
     pub cells: Vec<String>,
     pub style: Style,
     pub pid: Option<u32>,
-    pub details: Vec<String>,
+    pub subject: Subject,
     pub at: Option<i64>,
 }
 impl Table {
@@ -187,7 +181,7 @@ impl Table {
             cells,
             style,
             pid: None,
-            details: vec![],
+            subject: Subject::Cells,
             at: None,
         });
         self.rows.last_mut().unwrap()
@@ -222,7 +216,7 @@ impl Table {
             ("EVENT", 35),
             ("APP", 16),
         ]);
-        for e in events {
+        for (index, e) in events.iter().enumerate() {
             if (!kind.is_empty() && e.kind != kind)
                 || (!level.is_empty() && e.level != level)
                 || hidden.contains(e)
@@ -240,7 +234,7 @@ impl Table {
                 color(&e.level),
             );
             r.at = Some(e.at);
-            r.details = event_lines(e);
+            r.subject = Subject::Event(index);
         }
         self.empty = "No matching events in this window";
     }
@@ -268,7 +262,7 @@ fn add_opt<T: std::ops::Add<Output = T> + Copy>(a: Option<T>, b: Option<T>) -> O
         _ => a.or(b),
     }
 }
-fn access_for(s: &Snapshot, pid: u32) -> String {
+pub(super) fn access_for(s: &Snapshot, pid: u32) -> String {
     s.access
         .iter()
         .filter(|a| a.pid == Some(pid))
@@ -416,22 +410,14 @@ fn process_table(t: &mut Table, s: &Snapshot, tab: usize, sort: usize) {
         }
         let r = t.add(cells, style);
         if let Some(ids) = ids {
-            r.details = vec![
-                p.exe.clone(),
-                format!(
-                    "{} processes · summed resident RAM {} (shared memory may overlap)",
-                    ids.len(),
-                    bytes(p.ram)
-                ),
-                format!("PIDs: {ids:?}"),
-            ];
+            r.subject = Subject::Group(p.exe.clone(), ids.clone());
         } else {
             r.pid = Some(p.pid);
         }
     }
 }
 // Merge overlapping windows rather than adding concurrent readers' durations twice.
-fn stream_summary(s: &Snapshot, events: &[Event], resource: &str) -> Option<String> {
+pub(super) fn stream_summary(s: &Snapshot, events: &[Event], resource: &str) -> Option<String> {
     let midnight = s.at - s.at.rem_euclid(86400);
     let mut windows: Vec<_> = events
         .iter()
@@ -478,43 +464,13 @@ fn privacy(t: &mut Table, s: &Snapshot, events: &[Event]) {
         ("SOURCE", 14),
     ]);
     for name in RESOURCES {
-        let detail = |rows: &mut Vec<String>| {
-            if let Some(c) = s.sources.iter().find(|c| c.name == name) {
-                rows.push(format!("Coverage: {} · {}", c.state, c.detail));
-            }
-            if let Some(summary) = stream_summary(s, events, name) {
-                rows.push(summary);
-            }
-            if let Some(e) = events.iter().find(|e| {
-                e.kind == "privacy" && e.resource == name && e.access_status == "streaming"
-            }) {
-                rows.push(format!(
-                    "Last stream event: {} · {} · {}",
-                    timestamp(e.at),
-                    e.app,
-                    e.action
-                ));
-            }
-            rows.push("RECENT ACTIVITY".into());
-            for e in events
-                .iter()
-                .filter(|e| {
-                    (e.kind == "privacy" || (name == "Clipboard" && e.kind == "system"))
-                        && e.resource == name
-                })
-                .take(20)
-            {
-                rows.push(format!(
-                    "{}  {}  {}  {}",
-                    timestamp(e.at),
-                    e.app,
-                    e.action,
-                    e.detail
-                ));
-            }
-        };
         let mut any = false;
-        for a in s.access.iter().filter(|a| a.resource == name) {
+        for (index, a) in s
+            .access
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.resource == name)
+        {
             any = true;
             let r = t.add(
                 vec![
@@ -528,22 +484,7 @@ fn privacy(t: &mut Table, s: &Snapshot, events: &[Event]) {
                 ],
                 color(&a.status),
             );
-            r.details = vec![
-                format!("{} · {} · {}", a.app, a.resource, a.status),
-                format!("Device: {}", a.device),
-                format!("Source: {} · Permission: {}", a.source, a.permission),
-                format!("Observed since {}", timestamp(a.since)),
-            ];
-            if let Some(p) = a.pid.and_then(|pid| s.process(pid)) {
-                r.details.push(format!(
-                    "PID {} · {} · CPU {} · ↑ {}",
-                    p.pid,
-                    p.exe,
-                    pct(p.cpu),
-                    rate(p.tx_bps)
-                ));
-            }
-            detail(&mut r.details);
+            r.subject = Subject::Access(Some(index));
         }
         if !any {
             let (state, style) = evidence(s, name);
@@ -552,7 +493,7 @@ fn privacy(t: &mut Table, s: &Snapshot, events: &[Event]) {
                 |e| format!("{} · {} ago · {}", e.app, age(s.at - e.at), e.action),
             );
             let r = t.add(vec![name.into(), state, last], style);
-            detail(&mut r.details);
+            r.subject = Subject::Access(None);
         }
     }
 }
@@ -570,7 +511,7 @@ fn network(t: &mut Table, s: &Snapshot, tab: usize) {
                 ("LOCAL", 22),
                 ("AGE", 10),
             ]);
-            for c in &s.connections {
+            for (index, c) in s.connections.iter().enumerate() {
                 let listener = matches!(c.state.as_str(), "LISTEN" | "UNCONN");
                 if (tab == 3) != listener {
                     continue;
@@ -588,25 +529,20 @@ fn network(t: &mut Table, s: &Snapshot, tab: usize) {
                         c.state.clone(),
                         rate(c.tx_bps),
                         rate(c.rx_bps),
-                        c.local.clone(),
+                        if listener {
+                            c.remote.clone()
+                        } else {
+                            c.local.clone()
+                        },
                         age(s.at - c.since),
                     ],
                     if listener { Blue } else { Accent },
                 );
-                r.details = vec![
-                    format!("{}  ·  {}  ·  {}", c.app, c.protocol, c.state),
-                    format!("Local: {}", c.local),
-                    format!("Remote: {}", c.remote),
-                    format!("Observed since {}", timestamp(c.since)),
-                    format!("↓ {}   ↑ {}", rate(c.rx_bps), rate(c.tx_bps)),
-                ];
-                if let Some(pid) = c.pid {
-                    r.details
-                        .push(format!("PID {pid}  ·  Access: {}", access_for(s, pid)));
-                }
+                r.subject = Subject::Connection(index);
             }
             if tab == 3 {
                 t.headings[3] = "BIND ADDRESS";
+                t.headings[7] = "PEER";
             }
         }
         1 | 4 => {
@@ -809,10 +745,8 @@ impl App {
         if !self.query.is_empty() {
             let query = self.query.to_lowercase();
             t.rows.retain(|r| {
-                r.cells
-                    .iter()
-                    .chain(&r.details)
-                    .any(|v| v.to_lowercase().contains(&query))
+                r.cells.iter().any(|v| v.to_lowercase().contains(&query))
+                    || self.detail_matches(r, &query)
             });
         }
         t

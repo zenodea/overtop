@@ -60,7 +60,7 @@ fn sample(at: i64) -> Update {
 
 #[test]
 fn overview() {
-    let a = App::new(sample(1_800_000_000));
+    let mut a = App::new(sample(1_800_000_000));
     let plain = a.render(112, 30).plain();
     println!("{plain}");
     assert!(plain.contains("streaming · Studio"));
@@ -135,17 +135,89 @@ fn stream_time_excludes_handles_and_counts_overlapping_intervals_once() {
     }
     let mut a = App::new(update);
     a.change(2, 0);
+    a.inspect().unwrap();
     assert!(
-        a.current()
-            .unwrap()
-            .details
-            .iter()
-            .any(|s| s.contains("2 observed streams · ~30s"))
+        a.render(112, 32)
+            .plain()
+            .contains("2 observed streams · ~30s")
     );
+    a.handle(Key::Esc).unwrap();
     a.ask(Prompt::Clear("all".into()));
     a.input = "no".into();
     assert!(a.submit().is_err());
     assert!(!a.exit_after_clear);
+}
+
+#[test]
+fn reported_name_explained_in_both_live_and_saved_views() {
+    let mut u = sample(1800000000);
+    u.snapshot.access[0].app = "Zen (reported)".into();
+    u.snapshot.access[0].pid = None;
+    u.snapshot.access[0].resource = "Screen".into();
+    u.events[0].app = "Zen (reported)".into();
+    let mut a = App::new(u);
+    for tab in [0, 1] {
+        a.change(2, tab);
+        a.query = "Zen".into();
+        a.inspect().unwrap();
+        let view = a.render(110, 34).plain();
+        assert!(view.contains("PipeWire supplied the app name"));
+        assert!(view.contains("saved or sent"));
+    }
+}
+
+#[test]
+fn connection_tracks_the_socket_not_row_position() {
+    let at = 1_800_000_000;
+    let mut u = sample(at);
+    let mut socket = Connection {
+        protocol: "TCP".into(),
+        local: "192.0.2.15:4192".into(),
+        remote: "203.0.113.42:443".into(),
+        state: "ESTABLISHED".into(),
+        app: "rex".into(),
+        pid: Some(202),
+        rx_bps: Some(0),
+        tx_bps: Some(0),
+        since: at - 127,
+    };
+    u.snapshot.connections.push(socket.clone());
+    let mut a = App::new(u);
+    a.change(3, 0);
+    a.inspect().unwrap();
+    let first = a.render(112, 27).plain();
+    println!("{first}");
+    for text in [
+        "NETWORK / CONNECTION",
+        "rex  ·  PID 202",
+        "LOCAL",
+        "REMOTE",
+        "↓ Download",
+        "↑ Upload",
+        "None observed",
+        "2m 07s",
+    ] {
+        assert!(first.contains(text), "{text}");
+    }
+    let mut next = sample(at + 2);
+    socket.tx_bps = Some(8192);
+    next.snapshot.connections = vec![
+        Connection {
+            remote: "198.51.100.1:443".into(),
+            ..socket.clone()
+        },
+        socket.clone(),
+    ];
+    a.accept(next);
+    assert!(a.render(86, 25).plain().contains("8.0K/s"));
+    a.render(52, 13);
+    a.handle(Key::End).unwrap();
+    assert!(a.render(52, 13).plain().contains("Device access"));
+    let mut reused = sample(at + 4);
+    reused.snapshot.processes[1].start = at + 3;
+    reused.snapshot.connections.push(socket);
+    a.accept(reused);
+    assert!(a.render(90, 28).plain().contains("No longer observed"));
 }
 
 #[test]
