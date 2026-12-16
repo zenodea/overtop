@@ -151,7 +151,8 @@ impl App {
 
     /// Open on what is on screen, or on the event under the cursor.
     pub(super) fn open_timeline(&mut self) -> Result<(), String> {
-        if self.timeline.take().is_some() {
+        if self.timeline.is_some() {
+            self.folding = self.timeline.take();
             return Ok(());
         }
         if self.page == HISTORY
@@ -196,7 +197,7 @@ impl App {
             Key::Char('+' | '=') => t.zoom(t.span.saturating_sub(1), at),
             Key::Char('-') => t.zoom((t.span + 1).min(SPANS.len() - 1), at),
             Key::Esc if self.dialog.is_none() => {
-                self.timeline = None;
+                self.folding = self.timeline.take();
                 if self.mode != Mode::Live {
                     self.back_live();
                 }

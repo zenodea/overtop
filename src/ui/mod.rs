@@ -37,8 +37,9 @@ enum Prompt {
     Column,
     Filter(Option<(usize, &'static str)>),
     Time,
-    Action(Process),
-    Confirm(Process, String),
+    Action(Process, usize),
+    Confirm(Process, &'static str),
+    Cores(Process, Vec<bool>, usize),
     Number(String),
     Clear(String),
 }
@@ -48,14 +49,43 @@ impl Prompt {
             Self::Column | Self::Filter(None) => String::new(),
             Self::Filter(Some((_, label))) => format!("{label}:"),
             Self::Time => "Go to 5m, 2h, 1d ago or a Unix time:".into(),
-            Self::Action(_) => {
-                "pause, resume, terminate, kill, nice+, nice- or affinity:0,1:".into()
-            }
-            Self::Confirm(p, action) => format!("{action} {}? Type {}:", p.name, p.pid),
+            Self::Action(..) | Self::Confirm(..) | Self::Cores(..) => String::new(),
             Self::Number(name) => format!("{name}:"),
             Self::Clear(kind) => format!("Erase saved {kind} and quit? Type DELETE {kind}:"),
         }
     }
+}
+/// What can be done to a process: the action, its name, and the lit letter in it.
+fn choices(p: &Process) -> Vec<(&'static str, &'static str, char)> {
+    let mut all = vec![
+        match p.state.as_str() {
+            "T" => ("resume", "Resume", 'R'),
+            _ => ("pause", "Pause", 'P'),
+        },
+        ("terminate", "Terminate", 'T'),
+        ("kill", "Kill", 'K'),
+        ("nice+", "Slower", 'S'),
+        ("nice-", "Faster", 'F'),
+    ];
+    if cfg!(target_os = "linux") {
+        all.push(("cores", "Cores", 'C'));
+    }
+    all
+}
+/// The cores a process may use, from a list such as 0-3,6. All of them when that is unknown.
+fn allowed(list: Option<&str>, count: usize) -> Vec<bool> {
+    let part = |v: &str| {
+        let (a, z) = v.split_once('-').unwrap_or((v, v));
+        Some(a.trim().parse().ok()?..=z.trim().parse::<usize>().ok()?)
+    };
+    let parts: Option<Vec<_>> = list.and_then(|l| l.split(',').map(part).collect());
+    (0..count)
+        .map(|i| {
+            parts
+                .as_ref()
+                .is_none_or(|all| all.iter().any(|r| r.contains(&i)))
+        })
+        .collect()
 }
 struct App {
     update: Update,
@@ -77,6 +107,8 @@ struct App {
     filter_column: Option<usize>,
     dialog: Option<Dialog>,
     timeline: Option<timeline::Timeline>,
+    folding: Option<timeline::Timeline>, // closed, but still sliding out of sight
+    shutting: Option<Dialog>,
     saved: Option<std::path::PathBuf>, // where the history of earlier sessions lies
     prompt: Option<Prompt>,
     input: String,
@@ -114,6 +146,8 @@ impl App {
             filter_column: None,
             dialog: None,
             timeline: None,
+            folding: None,
+            shutting: None,
             saved: None,
             prompt: None,
             input: String::new(),
@@ -404,44 +438,7 @@ impl App {
             Prompt::Number(name) => {
                 self.setting(&name, Some(text.parse().map_err(|_| "Expected a number")?))?
             }
-            Prompt::Action(p) => {
-                if !matches!(
-                    text.as_str(),
-                    "pause" | "resume" | "terminate" | "kill" | "nice+" | "nice-"
-                ) && !text.starts_with("affinity:")
-                {
-                    return Err("Unknown process action".into());
-                }
-                self.ask(Prompt::Confirm(p, text));
-            }
-            Prompt::Confirm(p, name) => {
-                self.check_live()?;
-                if p.pid.to_string() != text {
-                    return Err("PID did not match · cancelled".into());
-                }
-                self.message = actions::apply(&p, &name)?;
-                let event = Event {
-                    pid: Some(p.pid),
-                    start: p.start,
-                    app: p.name.clone(),
-                    detail: self.message.clone(),
-                    ..Event::new(
-                        now(),
-                        "action",
-                        &name,
-                        format!("{} · {name} · PID {}", p.name, p.pid),
-                    )
-                };
-                if self.update.persistent {
-                    if let Err(e) = Store::audit(&config::db_path(), &event) {
-                        self.message.push_str(&format!(" · not logged: {e}"));
-                    }
-                } else {
-                    self.actions.insert(0, event.clone());
-                    self.actions.truncate(100);
-                }
-                self.update.events.insert(0, event);
-            }
+            Prompt::Action(..) | Prompt::Confirm(..) | Prompt::Cores(..) => (), // these take keys, not text
             Prompt::Clear(kind) => {
                 self.check_live()?;
                 if text != format!("DELETE {kind}") {
@@ -451,6 +448,88 @@ impl App {
                 self.exit_after_clear = true;
             }
         }
+        Ok(())
+    }
+    /// Keys while something is being done to a process.
+    fn choose(&mut self, key: Key) -> Result<(), String> {
+        use Key::*;
+        let around = |at: usize, n: usize| match key {
+            Left | Char('h') => (at + n - 1) % n,
+            Right | Char('l') | Tab => (at + 1) % n,
+            _ => at,
+        };
+        match self.prompt.take() {
+            _ if key == Esc => (),
+            Some(Prompt::Action(p, at)) => {
+                let all = choices(&p);
+                let hit = match key {
+                    Enter => Some(at),
+                    Char(c) => all.iter().position(|a| a.2 == c),
+                    _ => None,
+                };
+                match hit.map(|i| all[i].0) {
+                    None => self.prompt = Some(Prompt::Action(p, around(at, all.len()))),
+                    Some(act @ ("terminate" | "kill")) => {
+                        self.prompt = Some(Prompt::Confirm(p, act));
+                    }
+                    Some("cores") => {
+                        let facts = actions::details(&p)?;
+                        let list = facts.iter().find(|m| m.name == "CPU affinity");
+                        let count = self.update.snapshot.hardware.cores.len().max(1);
+                        let on = allowed(list.map(|m| m.value.as_str()), count);
+                        self.prompt = Some(Prompt::Cores(p, on, 0));
+                    }
+                    Some(act) => self.perform(&p, act)?,
+                }
+            }
+            Some(Prompt::Confirm(p, act)) => match key {
+                Char('y') => self.perform(&p, act)?,
+                Char('n') => (),
+                _ => self.prompt = Some(Prompt::Confirm(p, act)),
+            },
+            Some(Prompt::Cores(p, mut on, at)) => {
+                let list: Vec<_> = (0..on.len()).filter(|i| on[*i]).collect();
+                match key {
+                    Enter if !list.is_empty() => {
+                        let list: Vec<_> = list.iter().map(usize::to_string).collect();
+                        return self.perform(&p, &format!("affinity:{}", list.join(",")));
+                    }
+                    Enter => self.message = "It needs at least one core".into(),
+                    Char(' ') => on[at] = !on[at],
+                    Char('a') => on.fill(true),
+                    _ => (),
+                }
+                let at = around(at, on.len());
+                self.prompt = Some(Prompt::Cores(p, on, at));
+            }
+            other => self.prompt = other,
+        }
+        Ok(())
+    }
+    fn perform(&mut self, p: &Process, name: &str) -> Result<(), String> {
+        self.check_live()?;
+        self.message = actions::apply(p, name)?;
+        let event = Event {
+            pid: Some(p.pid),
+            start: p.start,
+            app: p.name.clone(),
+            detail: self.message.clone(),
+            ..Event::new(
+                now(),
+                "action",
+                name,
+                format!("{} · {name} · PID {}", p.name, p.pid),
+            )
+        };
+        if self.update.persistent {
+            if let Err(e) = Store::audit(&config::db_path(), &event) {
+                self.message.push_str(&format!(" · not logged: {e}"));
+            }
+        } else {
+            self.actions.insert(0, event.clone());
+            self.actions.truncate(100);
+        }
+        self.update.events.insert(0, event);
         Ok(())
     }
     /// Everything known about the thing under the cursor of a live page.
@@ -563,6 +642,13 @@ impl App {
             }
             return Ok(false);
         }
+        if matches!(
+            self.prompt,
+            Some(Prompt::Action(..) | Prompt::Confirm(..) | Prompt::Cores(..))
+        ) {
+            self.choose(key)?;
+            return Ok(false);
+        }
         if self.prompt.is_some() {
             match key {
                 Esc => {
@@ -596,7 +682,7 @@ impl App {
         if let Some(d) = &mut self.dialog {
             match key {
                 Esc | Enter | Char('i') => {
-                    self.dialog = None;
+                    self.shutting = self.dialog.take();
                     return Ok(false);
                 }
                 Char('J') => {
@@ -676,7 +762,7 @@ impl App {
             Char('!') => {
                 self.check_live()?;
                 let p = self.target().ok_or("Pick one process in Processes")?;
-                self.ask(Prompt::Action(p));
+                self.ask(Prompt::Action(p, 0));
             }
             Char('d') if (self.page, self.tab) == (HISTORY, 1) => {
                 if let Some(row) = self.current()
@@ -704,7 +790,7 @@ impl App {
             }
             Left | Right if self.mode != Mode::Live => self.step(key == Right)?,
             Left | Char('h') if self.page <= NETWORK && (self.dialog.is_some() || !self.live()) => {
-                self.dialog = None;
+                self.shutting = self.dialog.take();
             }
             Left | Char('h') => self.across(-1, false),
             Right | Char('l') if self.view.listed() => self.open(),

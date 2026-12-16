@@ -410,10 +410,23 @@ fn time_travel_is_read_only_and_back_live_recovers() {
     a.handle(Key::Char(' ')).unwrap();
     assert_eq!(a.update.snapshot.at, at);
     a.handle(Key::Char('!')).unwrap();
-    a.input = "pause".into();
-    a.submit().unwrap();
-    a.input = "wrong".into();
-    assert!(a.submit().is_err());
+    a.handle(Key::Char('K')).unwrap(); // the lit letter, then a question
+    assert!(a.render(120, 40).plain().contains("yes"));
+    a.handle(Key::Enter).unwrap(); // not an answer
+    assert!(matches!(a.prompt, Some(Prompt::Confirm(_, "kill"))));
+    a.handle(Key::Char('n')).unwrap();
+    assert!(a.prompt.is_none());
+    a.handle(Key::Char('!')).unwrap();
+    for (w, h) in [(80, 24), (150, 42)] {
+        let text = a.render(w, h).plain();
+        assert!(text.contains("Pause") && text.contains("Faster"), "{text}");
+    }
+    for _ in 0..4 {
+        a.handle(Key::Char('l')).unwrap();
+    }
+    assert!(matches!(a.prompt, Some(Prompt::Action(_, 4))));
+    assert!(a.handle(Key::Char('P')).is_err()); // a made-up process is not touched
+    assert!(a.prompt.is_none());
     assert_eq!(parse_time("5m", at).unwrap(), at - 300);
     assert!(parse_time("-1s", at).is_err());
     assert_eq!(timestamp(1_709_164_800), "2024-02-29 00:00:00");
@@ -783,6 +796,37 @@ fn the_tree_sorts_siblings_and_keeps_them_below_their_parent() {
     assert_eq!(pids(&a), [1, 2, 4, 3, 5, 6]);
     a.handle(Key::Char('C')).unwrap();
     assert_eq!(pids(&a), [1, 3, 2, 4, 5, 6]);
+}
+
+#[test]
+fn cores_are_switched_with_keys() {
+    assert_eq!(allowed(Some("0-1, 3"), 4), [true, true, false, true]);
+    assert_eq!(allowed(Some("?"), 2), [true, true]);
+    let mut a = App::new(sample(now()), 0.);
+    let p = a.update.snapshot.processes[0].clone();
+    a.prompt = Some(Prompt::Cores(p, vec![true, false], 0));
+    assert!(a.render(80, 24).plain().contains("core 0 on"));
+    a.handle(Key::Char(' ')).unwrap();
+    a.handle(Key::Enter).unwrap();
+    assert!(a.message.contains("one core") && a.prompt.is_some());
+    a.handle(Key::Char('h')).unwrap();
+    a.handle(Key::Char(' ')).unwrap();
+    assert!(a.render(150, 42).plain().contains("○● "));
+}
+
+#[test]
+fn the_timeline_and_the_inspector_slide_away() {
+    let mut a = App::new(sample(now()), 0.);
+    for (open, word) in [('t', "Timeline"), ('i', "PID")] {
+        a.handle(Key::Char(open)).unwrap();
+        assert!(settled(&mut a, 120, 40).contains(word));
+        a.handle(Key::Esc).unwrap();
+        a.render(120, 40);
+        a.view.tick += 0.08;
+        assert!(a.render(120, 40).plain().contains(word));
+        assert!(!settled(&mut a, 120, 40).contains(word));
+        assert!(a.folding.is_none() && a.shutting.is_none());
+    }
 }
 
 #[test]

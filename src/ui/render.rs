@@ -236,6 +236,80 @@ impl View {
         }
     }
 
+    /// The mark on the line above the keys, gliding like the one below the tabs.
+    fn point(&self, c: &mut Canvas, x: usize, n: usize) {
+        let glide = |key, to: usize| self.tween(key, to as f64, 0.16, to as f64).round() as usize;
+        let (x, n) = (glide("choice", x), glide("choicew", n));
+        c.bold(x, c.h - 2, &"━".repeat(n), palette().accent);
+    }
+
+    /// Things to do to a process, side by side.
+    fn choice_bar(&self, c: &mut Canvas, p: &Process, all: &[(&str, &str, char)], at: usize) {
+        let (w, y, t) = (c.w, c.h - 1, palette());
+        let names: usize = all.iter().map(|a| width(a.1)).sum();
+        let end = [("enter", "ok"), ("esc", "cancel")];
+        let tail = 5 + end
+            .iter()
+            .map(|(k, t)| width(k) + width(t) + 4)
+            .sum::<usize>();
+        let gap = if names + all.len() * 3 + tail + 26 <= w {
+            3
+        } else {
+            2
+        };
+        let body = names + (all.len() - 1) * gap;
+        let more = body + tail + 12 <= w;
+        let room = (w - 8 - body).saturating_sub(if more { tail } else { 0 });
+        let who = clip(&format!("{} {}", p.name, p.pid), room.min(30)).to_string();
+        let total = width(&who) + 5 + body + if more { tail } else { 0 };
+        let mut x = c.put((w - total.min(w)) / 2, y, &who, t.text);
+        x = c.put(x + 2, y, "│", t.faint) + 2;
+        for (i, (_, name, key)) in all.iter().enumerate() {
+            let on = i == at;
+            let e = c.ink(x, y, name, if on { t.text } else { t.muted }, on);
+            let lit = name.chars().position(|ch| ch == *key).unwrap_or(0);
+            c.bold(x + lit, y, &key.to_string(), t.accent);
+            if on {
+                self.point(c, x, e - x);
+            }
+            x = e + gap;
+        }
+        if more {
+            x = c.put(x + 2 - gap, y, "│", t.faint) + 2;
+            for (k, what) in end {
+                x = c.bold(x, y, k, t.accent) + 1;
+                x = c.put(x, y, what, t.muted) + 3;
+            }
+        }
+    }
+
+    /// One dot for each core, filled if the process may run there.
+    fn cores_bar(&self, c: &mut Canvas, p: &Process, on: &[bool], at: usize) {
+        let (w, y, t) = (c.w, c.h - 1, palette());
+        let room = on.len().min(w - 60);
+        let from = (at + 1).saturating_sub(room);
+        let who = clip(&p.name, 12).to_string();
+        let what = if on[at] { "on" } else { "off" };
+        let note = format!("core {at} {what}");
+        let keys = [("space", "switch"), ("a", "all"), ("enter", "ok")];
+        let tail: usize = keys.iter().map(|(k, t)| width(k) + width(t) + 3).sum();
+        let total = width(&who) + 5 + room + 2 + 11 + 3 + tail;
+        let mut x = c.put(w.saturating_sub(total) / 2, y, &who, t.text);
+        x = c.put(x + 2, y, "│", t.faint) + 2;
+        for (i, &lit) in on.iter().enumerate().skip(from).take(room) {
+            let tone = if lit { t.ok } else { t.faint };
+            c.put(x + i - from, y, if lit { "●" } else { "○" }, tone);
+        }
+        self.point(c, x + at - from, 1);
+        x += room + 2;
+        c.put(x, y, &note, t.text);
+        x = c.put(x + 12, y, "│", t.faint) + 2;
+        for (k, what) in keys {
+            x = c.bold(x, y, k, t.accent) + 1;
+            x = c.put(x, y, what, t.muted) + 2;
+        }
+    }
+
     fn help(&self, c: &mut Canvas) {
         const MOVE: [(&str, &str); 9] = [
             ("j k", "down, up"),
@@ -312,20 +386,25 @@ impl App {
             self.view.covered = self.help;
             let wide = self.view.main(w);
             // The page makes room for the timeline and the panel, so nothing is ever covered.
-            let strip = self
-                .timeline
-                .as_ref()
-                .filter(|_| !self.help)
-                .map_or(0., |_| {
-                    let full = timeline::Timeline::tall(h);
-                    self.view.tween("strip", full as f64, 0.24, 0.)
-                });
-            let strip = strip.round() as usize;
-            let dock = self.dialog.as_ref().filter(|_| !self.help).map_or(0., |d| {
-                let full = (d.tall(wide) + 1).min(((h - strip - 4) * 9 / 20).max(9));
-                self.view.tween("dock", full as f64, 0.24, 0.)
-            });
-            let dock = dock.round() as usize;
+            // What was closed stays until it has slid away.
+            let slide = |key, full: usize, open: bool| {
+                let to = if open { full as f64 } else { 0. };
+                self.view.tween(key, to, 0.24, 0.).round() as usize
+            };
+            let tall = timeline::Timeline::tall(h);
+            let strip = match (&self.timeline, &self.folding) {
+                _ if self.help => 0,
+                (None, None) => 0,
+                (open, _) => slide("strip", tall, open.is_some()),
+            };
+            let dialog = self.dialog.as_ref().or(self.shutting.as_ref());
+            let most = ((h - strip - 4) * 9 / 20).max(9);
+            let full = dialog.as_ref().map_or(0, |d| (d.tall(wide) + 1).min(most));
+            let dock = if self.help || dialog.is_none() {
+                0
+            } else {
+                slide("dock", full, self.dialog.is_some())
+            };
             c.h = h - strip - dock;
             self.page(&mut c);
             c.h = h - strip;
@@ -338,18 +417,27 @@ impl App {
                 c.put(wide + 1, h - 2, "─", palette().faint);
             }
             if dock > 1
-                && let Some(dialog) = &mut self.dialog
+                && let Some(dialog) = self.dialog.as_mut().or(self.shutting.as_mut())
             {
-                dialog.draw(&self.view, &mut c, h - 1 - strip - dock, dock - 1);
+                c.floor = h - 2 - strip;
+                dialog.draw(&self.view, &mut c, h - 1 - strip - dock, full - 1);
             }
             self.wind(w);
-            if strip > 5
-                && let Some(timeline) = &self.timeline
+            if strip > 1
+                && let Some(timeline) = self.timeline.as_ref().or(self.folding.as_ref())
             {
+                c.floor = h - 2;
                 let past = (self.mode != Mode::Live).then_some(self.update.snapshot.at);
                 let latest = self.pending.as_ref().unwrap_or(&self.update).snapshot.at;
-                let area = (h - 1 - strip, strip - 1);
+                let area = (h - 1 - strip, tall - 1);
                 timeline.draw(&self.view, &mut c, area, past, latest);
+            }
+            c.floor = h;
+            if strip == 0 || self.timeline.is_some() {
+                self.folding = None;
+            }
+            if dock == 0 || self.dialog.is_some() {
+                self.shutting = None;
             }
         }
         self.view.tweens.borrow_mut().retain(|_, t| t.seen);
@@ -406,6 +494,18 @@ impl App {
             c.put((w - width(&text)) / 2, h - 2, &text, tone);
         }
 
+        match &self.prompt {
+            Some(Prompt::Action(p, at)) => {
+                return self.view.choice_bar(c, p, &choices(p), *at);
+            }
+            Some(Prompt::Confirm(p, act)) => {
+                let who = format!("{} {}?", p.name, p.pid);
+                let keys = [(*act, who.as_str()), ("y", "yes"), ("n", "no")];
+                return self.view.keys_bar(c, &keys, palette().text);
+            }
+            Some(Prompt::Cores(p, on, at)) => return self.view.cores_bar(c, p, on, *at),
+            _ => (),
+        }
         if let Some(prompt) = &self.prompt {
             let typed = format!("{} {}▎", prompt.label(), self.input);
             let typed = typed.trim_start();
