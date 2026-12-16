@@ -705,7 +705,13 @@ impl View {
             );
             b.ink(4, y, r, if held.is_some() { p.text } else { p.muted }, hot);
             b.put(gx, y, &"·".repeat(gw), p.faint);
-            for d in self.devices.iter().filter(|d| d.resource == *r) {
+            let seen = |d: &&Device| d.to.is_none_or(|t| t > self.now - secs);
+            for d in self
+                .devices
+                .iter()
+                .filter(|d| d.resource == *r)
+                .filter(seen)
+            {
                 let (l, e) = (col(d.from), col(d.to.unwrap_or(self.now)));
                 let tone = if calm(r, &d.app) {
                     p.app(&d.app)

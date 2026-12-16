@@ -258,7 +258,7 @@ impl World {
     }
     /// A dismissed finding leaves the activity list too.
     pub fn forget(&mut self, e: &Event) {
-        let same = |n: &Note| n.app == e.app && e.title.ends_with(&n.text);
+        let same = |n: &Note| n.app == e.app && e.title.contains(&n.text);
         self.notes.retain(|n| !same(n));
     }
     /// Findings, log lines and gaps come from the collectors. Apps, connections and devices are
@@ -276,12 +276,14 @@ impl World {
         let mut notes: Vec<_> = fresh
             .take(60)
             .map(|e| {
-                let head = format!("{} · ", e.app);
+                // The app has a place of its own on the line.
+                let (head, tail) = (format!("{} · ", e.app), format!(" · {}", e.app));
+                let text = e.title.strip_prefix(&head).unwrap_or(&e.title);
                 Note {
                     at: self.now - (self.snap.at - e.at) as f64,
                     stamp: e.at,
                     app: e.app.clone(),
-                    text: e.title.strip_prefix(&head).unwrap_or(&e.title).into(),
+                    text: text.strip_suffix(&tail).unwrap_or(text).into(),
                     tone: match e.level.as_str() {
                         "critical" => Bad,
                         "warning" => Warn,
