@@ -136,6 +136,30 @@ pub(crate) struct Update {
     pub cfg: Settings,
 }
 
+const SETTINGS: &str = "Settings file";
+/// A typo must not end monitoring. Keep the last good settings until the file reads well again,
+/// and report each new problem once.
+fn reload(last: Settings, broken: &mut String, events: &mut Vec<Event>) -> Settings {
+    let (cfg, problem) = match config::load() {
+        Ok(cfg) => (cfg, String::new()),
+        Err(e) => (last, e),
+    };
+    if *broken != problem {
+        let mut e = if problem.is_empty() {
+            Event::new(now(), "monitoring", "restored", "Settings file works again")
+        } else {
+            let title = "Settings file has a mistake · using the previous settings";
+            let mut e = Event::new(now(), "monitoring", "failed", title);
+            e.level = "warning".into();
+            e
+        };
+        e.detail = problem.clone();
+        events.push(e);
+        *broken = problem;
+    }
+    cfg
+}
+
 /// The UI never blocks on a collector. Standalone observations only live in memory.
 pub(crate) fn subscribe() -> mpsc::Receiver<Result<Update, String>> {
     let (tx, rx) = mpsc::sync_channel(1);
@@ -145,11 +169,18 @@ pub(crate) fn subscribe() -> mpsc::Receiver<Result<Update, String>> {
         let mut events = Vec::new();
         let mut engine = Engine::new(&[]);
         let mut last_at: i64 = 0;
+        let mut settings = None;
+        let mut broken = String::new();
         loop {
             let tick = Instant::now();
             let mut interval = 2;
             let result = (|| {
-                let cfg = config::load()?;
+                let mut batch = Vec::new();
+                let cfg = match settings.take() {
+                    None => config::load()?,
+                    Some(last) => reload(last, &mut broken, &mut batch),
+                };
+                settings = Some(cfg.clone());
                 interval = cfg.interval;
                 let shared = read_daemon(interval)?;
                 let persistent = shared.is_some();
@@ -160,7 +191,7 @@ pub(crate) fn subscribe() -> mpsc::Receiver<Result<Update, String>> {
                     previous_mode = Some(persistent);
                     last_at = 0;
                 }
-                let snapshot = if let Some(s) = shared {
+                let mut snapshot = if let Some(s) = shared {
                     if last_at != 0 && s.at != last_at {
                         let db = Store::open(&config::db_path(), false)?;
                         // Journal events arrive after their original timestamp. Replace the
@@ -174,7 +205,6 @@ pub(crate) fn subscribe() -> mpsc::Receiver<Result<Update, String>> {
                     last_at = s.at;
                     s
                 } else {
-                    let mut batch = Vec::new();
                     let mut s = collectors.sample(&cfg, &mut batch);
                     engine.update(&mut s, &cfg, &mut batch);
                     batch.reverse();
@@ -183,6 +213,9 @@ pub(crate) fn subscribe() -> mpsc::Receiver<Result<Update, String>> {
                     events = batch;
                     s
                 };
+                if !broken.is_empty() && !snapshot.sources.iter().any(|s| s.name == SETTINGS) {
+                    snapshot.source(SETTINGS, "partial", &broken);
+                }
                 let mut counts = std::collections::HashMap::new();
                 events.retain(|e| {
                     let n = counts.entry(e.kind.clone()).or_insert(0);
@@ -318,6 +351,7 @@ pub fn daemon() -> Result<(), String> {
         None => "No earlier snapshot in this store".into(),
     };
     let mut events = vec![initial];
+    let mut broken = String::new();
     unsafe {
         signal(2, stop as *const () as usize);
         signal(15, stop as *const () as usize);
@@ -330,6 +364,9 @@ pub fn daemon() -> Result<(), String> {
             "ok",
             "Private SQLite history · monitoring service",
         );
+        if !broken.is_empty() {
+            s.source(SETTINGS, "partial", &broken);
+        }
         engine.update(&mut s, &cfg, &mut events);
         db.save(&s, &events, &cfg)?;
         events.clear();
@@ -346,6 +383,6 @@ pub fn daemon() -> Result<(), String> {
             db.save(&s, &[end], &cfg)?;
             return Ok(());
         }
-        cfg = config::load()?;
+        cfg = reload(cfg, &mut broken, &mut events);
     }
 }

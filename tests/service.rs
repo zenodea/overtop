@@ -77,6 +77,21 @@ fn ephemeral_then_persistent_and_readable_after_exit() {
             .contains("service started")
     );
     assert!(s.json(&["hardware", "--since", "1m"]).contains("ram_total"));
+    // A typo keeps the recorder running, with its last good settings and a note in the history.
+    let config = s.home.join("config.conf");
+    let good = fs::read_to_string(&config).unwrap();
+    for (text, note) in [
+        (good.replace("interval=1", "interval=oops"), "has a mistake"),
+        (good, "works again"),
+    ] {
+        fs::write(&config, text).unwrap();
+        let start = Instant::now();
+        while !s.json(&["history", "--kind", "monitoring"]).contains(note) {
+            assert!(s.child.as_mut().unwrap().try_wait().unwrap().is_none());
+            assert!(start.elapsed() < Duration::from_secs(10), "{note}");
+            sleep(Duration::from_millis(100));
+        }
+    }
     let p = s.child.as_mut().unwrap();
     // Only signal the test's own child, not a process looked up by name.
     unsafe extern "C" {
