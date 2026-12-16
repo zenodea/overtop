@@ -90,6 +90,36 @@ fn disabled_discards_baseline_and_emits_no_network_data() {
 }
 
 #[test]
+fn interface_packet_rates_use_interval_and_omit_undefined_means() {
+    let mut before = Interface {
+        name: "test0".into(),
+        rx: 9999,
+        rx_packets: 20,
+        tx: 1500,
+        tx_packets: 1,
+        ..Default::default()
+    };
+    let mut after = before.clone();
+    after.rx += 300;
+    after.rx_packets += 5;
+    let mut metrics = vec![];
+    packet_deltas(&after, &before, 2.0, &mut metrics);
+    assert_eq!(metrics.len(), 3);
+    assert_eq!(metrics[0].name, "Network · test0 RX packets/s");
+    assert_eq!(metrics[0].value, "2.50");
+    assert_eq!(metrics[1].name, "Network · test0 RX mean B/pkt");
+    assert_eq!(metrics[1].value, "60.0");
+    assert_eq!(metrics[2].name, "Network · test0 TX packets/s");
+    assert_eq!(metrics[2].value, "0.00");
+    metrics.clear();
+    packet_deltas(&after, &before, 0.0, &mut metrics);
+    before.rx = u64::MAX;
+    before.tx_packets = u64::MAX;
+    packet_deltas(&after, &before, 1.0, &mut metrics);
+    assert!(metrics.is_empty());
+}
+
+#[test]
 fn diagnostic_counters_use_names_not_field_offsets() {
     let mut metrics = Vec::new();
     counters(
@@ -144,6 +174,18 @@ fn live() {
         assert!(!s.interfaces.is_empty());
         assert_eq!(s.interfaces.iter().any(|i| i.rx_bps.is_some()), detailed);
         assert_eq!(!s.system.is_empty(), detailed);
+        if detailed {
+            assert!(s.system.iter().any(|m| m.name.ends_with("packets/s")));
+            let tcp_metrics: Vec<_> = s
+                .system
+                .iter()
+                .filter(|m| m.name.contains("min/med/max") || m.name.contains("live retransmits"))
+                .collect();
+            eprintln!("TCP metrics: {tcp_metrics:?}");
+            if s.connections.iter().any(|c| c.tx_bps.is_some()) {
+                assert!(!tcp_metrics.is_empty());
+            }
+        }
         assert!(s.sources.iter().all(|src| src.state != "unavailable"));
         std::thread::sleep(Duration::from_millis(50));
     }
