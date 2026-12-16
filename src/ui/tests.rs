@@ -254,10 +254,10 @@ fn overview() {
 fn keys_reach_every_page_and_section() {
     let mut a = App::new(sample(now()), 0.);
     for (i, page) in PAGES.iter().enumerate() {
-        let key = if i == SETTINGS {
-            ','
-        } else {
-            (b'1' + i as u8) as char
+        let key = match i {
+            HISTORY => 'a',
+            SETTINGS => ',',
+            _ => (b'1' + i as u8) as char,
         };
         a.handle(Key::Char(key)).unwrap();
         assert!(a.render(150, 40).plain().contains(page));
@@ -274,49 +274,98 @@ fn keys_reach_every_page_and_section() {
         }
         assert_eq!((a.page, a.tab), (i, 0));
     }
-    // Esc leaves the settings for the page they were opened from.
+    // Esc leaves history and the settings for the page they were opened from.
     a.handle(Key::Esc).unwrap();
-    assert_eq!(a.page, HISTORY);
+    assert_eq!(a.page, GRAPHS);
     for (key, page) in [
         ('L', 0),
-        ('H', HISTORY),
-        ('g', HISTORY),
+        ('H', GRAPHS),
+        ('a', HISTORY),
+        (',', SETTINGS),
+        (',', GRAPHS),
+        ('g', GRAPHS),
         ('t', 0),
         ('c', SETTINGS),
     ] {
         a.handle(Key::Char(key)).unwrap();
-        assert_eq!(a.page, page);
+        assert_eq!(a.page, page, "{key}");
     }
     assert_eq!(a.tab, 2);
 }
 
 #[test]
-fn an_app_unfolds_into_processes_that_can_be_picked() {
+fn history_and_settings_have_no_tab_while_they_are_closed() {
     let mut a = App::new(sample(now()), 0.);
-    a.render(120, 40);
+    let tabs = |a: &mut App| {
+        a.render(150, 40)
+            .plain()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert!(!tabs(&mut a).contains("History") && !tabs(&mut a).contains("Settings"));
+    a.handle(Key::Char('a')).unwrap();
+    assert!(tabs(&mut a).contains("a History"));
+}
+
+#[test]
+fn overview_shows_apps_and_connections_and_the_cursor_moves_between_them() {
+    let mut u = sample(now());
+    for i in 0..3 {
+        u.snapshot.connections.push(Connection {
+            app: "Studio".into(),
+            pid: Some(202),
+            protocol: "TCP".into(),
+            local: format!("192.0.2.1:4000{i}"),
+            remote: format!("203.0.113.{i}:443"),
+            state: "ESTABLISHED".into(),
+            ..Default::default()
+        });
+    }
+    let mut a = App::new(u, 0.);
+    for (w, h) in [(150, 42), (80, 24)] {
+        let text = settled(&mut a, w, h);
+        for part in ["Apps", "Connections", "Studio", "203.0.113.2:443"] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+    }
     assert!(a.handle(Key::Char('!')).is_err()); // two processes, so which one?
-    for key in ['l', 'j', 'j'] {
-        a.handle(Key::Char(key)).unwrap();
-        a.render(120, 40);
-    }
-    assert_eq!(a.target().unwrap().pid, 202);
-    a.handle(Key::Enter).unwrap();
-    for _ in 0..2 {
-        a.view.tick += 1.; // let the panel slide up
-        a.render(120, 40);
-    }
-    assert!(a.render(120, 40).plain().contains("PID 202"));
-    a.handle(Key::Char('k')).unwrap(); // the panel follows the cursor
-    assert!(a.render(120, 40).plain().contains("PID 200"));
+    a.handle(Key::Char('l')).unwrap();
+    assert!(settled(&mut a, 150, 42).contains("peak")); // the app, where connections were
+    a.handle(Key::Char('s')).unwrap();
     a.handle(Key::Char('j')).unwrap();
-    let mut next = sample(now() + 1);
-    next.snapshot.processes.pop();
-    a.accept(next);
-    assert!(a.render(120, 40).plain().contains("Exited"));
+    assert_eq!((a.page, a.tab), (OVERVIEW, 1));
+    assert!(a.view.pick[NETWORK].ends_with("203.0.113.1:443"));
     assert_eq!(a.view.pick[OVERVIEW], "Studio");
+    a.handle(Key::Char('l')).unwrap();
+    assert!(settled(&mut a, 150, 42).contains("Used for"));
+    a.handle(Key::Char('i')).unwrap();
+    a.handle(Key::Char('j')).unwrap(); // the panel follows the cursor
+    assert!(settled(&mut a, 150, 42).contains("192.0.2.1:40002"));
     a.handle(Key::Esc).unwrap();
-    a.handle(Key::Char('h')).unwrap();
-    assert!(a.view.unfolded.is_empty() && !a.view.open[OVERVIEW]);
+    // A click puts the cursor into the table it lands on.
+    let text = settled(&mut a, 150, 42);
+    let y = text
+        .lines()
+        .position(|l| l.starts_with("  Studio"))
+        .unwrap();
+    a.handle(Key::Click(4, y)).unwrap();
+    assert_eq!((a.tab, a.view.pick[OVERVIEW].as_str()), (0, "Studio"));
+}
+
+#[test]
+fn the_sidebar_of_processes_is_about_the_one_under_the_cursor() {
+    let mut a = App::new(sample(now()), 0.);
+    a.change(PROCESSES, 0);
+    let pids: Vec<_> = a.table().rows.iter().filter_map(|r| r.pid).collect();
+    for pid in pids {
+        let text = settled(&mut a, 150, 42);
+        let head = text.lines().nth(2).unwrap();
+        assert!(head.ends_with(&pid.to_string()), "{head}");
+        assert!(text.contains("Started by") && text.contains("Threads"));
+        a.handle(Key::Char('j')).unwrap();
+    }
 }
 
 #[test]
@@ -358,7 +407,7 @@ fn time_travel_is_read_only_and_back_live_recovers() {
     a.handle(Key::Right).unwrap();
     assert_eq!(a.update.snapshot.at, at - 20);
     assert!(a.handle(Key::Char('!')).is_err());
-    a.change(OVERVIEW, 1);
+    a.change(PROCESSES, 0);
     a.handle(Key::Char(' ')).unwrap();
     assert_eq!(a.update.snapshot.at, at);
     a.handle(Key::Char('!')).unwrap();
@@ -518,7 +567,7 @@ fn input_handles_group_only_for_the_same_process_and_keep_each_path() {
 fn process_shortcuts_and_clicks_sort_reverse_and_scope_text_filters() {
     use Key::*;
     let mut a = App::new(sample(1_800_000_000), 0.);
-    a.change(OVERVIEW, 1);
+    a.change(PROCESSES, 0);
     a.width = 124;
     a.update.snapshot.processes[1].user = "200".into();
     let view = a.render(124, 36).plain();
@@ -557,7 +606,7 @@ fn process_shortcuts_and_clicks_sort_reverse_and_scope_text_filters() {
     assert_eq!(a.current().unwrap().pid, Some(202));
     a.handle(Char('s')).unwrap();
     assert!(a.filter_column.is_none() && a.query.is_empty());
-    a.change(OVERVIEW, 2);
+    a.change(PROCESSES, 1);
     assert_eq!(a.table().sort, Some((1, false))); // the tree starts in its natural order
 }
 
@@ -594,7 +643,7 @@ fn the_cursor_follows_its_row_through_new_samples() {
         u
     };
     let mut a = App::new(load(100, [30., 20., 10.]), 0.);
-    a.change(OVERVIEW, 1);
+    a.change(PROCESSES, 0);
     a.render(100, 30);
     a.handle(Key::Char('j')).unwrap();
     assert_eq!(a.current().unwrap().pid, Some(301));
@@ -638,7 +687,7 @@ fn open_inspectors_follow_their_process_and_device() {
     let view = settled(&mut a, 110, 34);
     assert!(view.contains("Exited") && view.contains("12.3%"));
 
-    a.change(3, 0);
+    a.change(PRIVACY, 0);
     a.handle(Key::Char('i')).unwrap();
     assert!(settled(&mut a, 110, 34).contains("STREAMING"));
     let mut next = sample(106);
@@ -688,7 +737,7 @@ fn the_listening_app_is_named_instead_of_the_sound_server() {
     assert!(view.contains("zen · microphone") && !view.contains("pipewire ·"));
     let zen = view.lines().find(|l| l.contains(" zen ")).unwrap();
     assert!(zen.contains("microphone"));
-    a.change(3, 0);
+    a.change(PRIVACY, 0);
     a.handle(Key::Char('i')).unwrap();
     assert!(settled(&mut a, 150, 40).contains("Reported by the app · not verified"));
     // Without a known listener the sound server is all there is to show.
@@ -705,6 +754,7 @@ fn the_sidebar_stays_on_every_section_of_a_page() {
     let mut a = App::new(sample(now()), 0.);
     for (page, titles) in [
         (OVERVIEW, ["Privacy", "System", "Traffic"]),
+        (PROCESSES, ["CPU", "Started by", "Connections"]),
         (NETWORK, ["Traffic", "Sockets", "Listening Ports"]),
     ] {
         for tab in 0..tabs(page).len() {
@@ -740,7 +790,7 @@ fn the_tree_sorts_siblings_and_keeps_them_below_their_parent() {
     })
     .into();
     let mut a = App::new(u, 0.);
-    a.change(OVERVIEW, 2);
+    a.change(PROCESSES, 1);
     let pids = |a: &App| {
         a.table()
             .rows

@@ -1,21 +1,30 @@
 use super::*;
 use std::collections::{BTreeMap, HashMap};
 
-pub(super) const PAGES: [&str; 7] = [
-    "Overview", "Network", "System", "Privacy", "Graphs", "History", "Settings",
+pub(super) const PAGES: [&str; 8] = [
+    "Overview",
+    "Processes",
+    "Network",
+    "System",
+    "Privacy",
+    "Graphs",
+    "History",
+    "Settings",
 ];
 pub(super) const OVERVIEW: usize = 0;
-pub(super) const NETWORK: usize = 1;
-pub(super) const SYSTEM: usize = 2;
-pub(super) const PRIVACY: usize = 3;
-pub(super) const GRAPHS: usize = 4;
-pub(super) const HISTORY: usize = 5;
-/// The settings have a page, but no tab of their own.
-pub(super) const SETTINGS: usize = 6;
-/// The sections of a page. The first one of every page before History is a live view.
+pub(super) const PROCESSES: usize = 1;
+pub(super) const NETWORK: usize = 2;
+pub(super) const SYSTEM: usize = 3;
+pub(super) const PRIVACY: usize = 4;
+pub(super) const GRAPHS: usize = 5;
+/// From here on pages open with a key of their own and have no tab while they are closed.
+pub(super) const HISTORY: usize = 6;
+pub(super) const SETTINGS: usize = 7;
+/// The sections of a page. Overview shows both of its tables at once.
 pub(super) fn tabs(page: usize) -> &'static [&'static str] {
     match page {
-        OVERVIEW => &["Apps", "Processes", "Tree", "I/O"],
+        OVERVIEW => &["Apps", "Connections"],
+        PROCESSES => &["Processes", "Tree", "I/O"],
         NETWORK => &[
             "Connections",
             "Listeners",
@@ -560,8 +569,8 @@ impl App {
         let tab = self.tab;
         let kind = tabs(self.page)[tab];
         match (self.page, tab) {
-            (_, 0) if self.page < HISTORY => (), // a live view draws itself
-            (OVERVIEW, _) => process_table(&mut t, s, kind, self.sort, self.reverse),
+            _ if self.live() => (), // a live view draws itself
+            (PROCESSES, _) => process_table(&mut t, s, kind, self.sort, self.reverse),
             (NETWORK, _) => {
                 network(&mut t, s, kind, self.sort);
                 t.order(kind, self.sort, self.reverse);

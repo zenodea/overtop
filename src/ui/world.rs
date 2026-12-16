@@ -172,6 +172,7 @@ pub(super) struct World {
     pub load: [Series; 5], // cpu, ram, gpu, down, up
     pub apps: BTreeMap<String, Program>,
     pub family: HashMap<String, Vec<usize>>, // the processes of each app, busiest first
+    pub tracks: HashMap<u32, (i64, Series)>, // load of each process, with when it began
     pub conns: BTreeMap<(String, String), Conn>,
     pub devices: Vec<Device>,
     pub notes: VecDeque<Note>,
@@ -353,6 +354,16 @@ impl World {
             part.sensors = sensors;
         }
 
+        let mut tracks = std::mem::take(&mut self.tracks);
+        for p in &s.processes {
+            let old = tracks.remove(&p.pid).filter(|t| t.0 == p.start);
+            let mut track = old.map_or_else(Series::new, |t| t.1);
+            push(&mut track, now, p.cpu.unwrap_or(0.));
+            if track.len() > 70 {
+                track.pop_front();
+            }
+            self.tracks.insert(p.pid, (p.start, track));
+        }
         self.family.clear();
         let mut owner = HashMap::new();
         let mut fresh: BTreeMap<String, Program> = BTreeMap::new();

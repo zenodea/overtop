@@ -5,9 +5,8 @@ use std::collections::BTreeMap;
 impl View {
     fn app_table(&self, b: &mut Canvas, (x, y, w, h): (usize, usize, usize, usize)) {
         let p = palette();
-        let rows = self.lines();
-        let apps = rows.iter().filter(|l| l.process.is_none()).count();
-        self.sections(b, w, &format!("{apps} running"));
+        let rows = self.app_rows();
+        self.half(b, (y, w), 0, &format!("{} running", rows.len()));
         // Columns from the right. The optional ones leave first when it gets narrow.
         let end = x + w;
         let (trend, gpu, dev) = (w >= 74, w >= 84, w >= 104);
@@ -19,9 +18,9 @@ impl View {
         let wide = (cpu - x).saturating_sub(34).clamp(6, 18);
         let right = |b: &mut Canvas, end: usize, t: &str, key: char| {
             let x = end - t.chars().count();
-            self.head(b, x, t, key, x - 1);
+            self.head(b, (x, y + 1, OVERVIEW), t, key, x - 1);
         };
-        self.head(b, x + 2, "App", 'A', x + 5);
+        self.head(b, (x + 2, y + 1, OVERVIEW), "App", 'A', x + 5);
         right(b, cpu, "CPU", 'C');
         if trend {
             b.bold(tr - 10, y + 1, "Last 30s", p.muted);
@@ -30,60 +29,16 @@ impl View {
         if gpu {
             right(b, gp, "GPU", 'U');
         }
-        self.flow_head(b, net);
+        self.flow_head(b, net, y + 1, OVERVIEW);
         if dev {
-            self.head(b, net + 3, "Devices", 'D', net + 10);
+            self.head(b, (net + 3, y + 1, OVERVIEW), "Devices", 'D', net + 10);
         }
         let room = h.saturating_sub(2);
-        let at = rows.iter().position(|r| r.key == self.pick[0]).unwrap_or(0);
-        let skip = self.scroll(rows.len(), at, room);
-        for (j, line) in rows.iter().skip(skip).take(room).enumerate() {
+        let at = rows.iter().position(|r| *r.0 == self.pick[OVERVIEW]);
+        let skip = self.scroll(OVERVIEW, rows.len(), at.unwrap_or(0), room);
+        for (j, (name, a)) in rows.iter().skip(skip).take(room).enumerate() {
             let yy = y + 2 + j;
-            let Line { key, name, app, .. } = line;
-            let (a, on) = (*app, *key == self.pick[0]);
-            if let Some(q) = line.process {
-                self.row(b, (x, yy, w), key, BEFORE, None);
-                let cpu_now = q.cpu.unwrap_or(0.);
-                let heat = p.heat(cpu_now / 100.);
-                let end = b.put(x + 2, yy, " └ ", p.faint);
-                let left = cpu - wide - 8;
-                let pid = q.pid.to_string();
-                let tone = if on { p.text } else { p.muted };
-                if trend {
-                    b.fit(end, yy, left.saturating_sub(end), &q.name, tone, on);
-                    b.right(tr, yy, &pid, p.faint);
-                } else {
-                    let space = left.saturating_sub(end + 9);
-                    let end = b.fit(end, yy, space, &q.name, tone, on);
-                    b.put(end + 1, yy, &pid, p.faint);
-                }
-                self.bar(
-                    b,
-                    (cpu - wide - 7, yy, wide),
-                    &format!("pid {}", q.pid),
-                    cpu_now / 100.,
-                    heat,
-                );
-                let percent = |v: f64| {
-                    if v < 0.05 {
-                        "-".into()
-                    } else {
-                        format!("{v:.1}")
-                    }
-                };
-                let tone = if cpu_now < 1. { p.muted } else { heat };
-                b.right(cpu, yy, &percent(cpu_now), tone);
-                b.right(mem, yy, &amount(q.ram as f64), p.muted);
-                if gpu {
-                    b.right(gp, yy, &percent(q.gpu.unwrap_or(0.)), p.muted);
-                }
-                self.rates(b, net, yy, q.rx_bps.unwrap_or(0), q.tx_bps.unwrap_or(0));
-                if dev {
-                    let held = data::access_for(&self.snap, q.pid).to_lowercase();
-                    b.fit(net + 3, yy, 13, &held, p.muted, false);
-                }
-                continue;
-            }
+            let on = self.tab == 0 && **name == self.pick[OVERVIEW];
             let dying = self.row(b, (x, yy, w), name, a.born, a.gone);
             let fade = dying.map_or(0., |t| 0.45 + 0.4 * t);
             let soft = |c: Color| mix(c, p.bg, fade);
@@ -175,10 +130,10 @@ impl View {
         }
     }
 
-    fn flow_head(&self, b: &mut Canvas, end: usize) {
-        self.head(b, end - 7, "Rx↓", 'R', end - 8);
-        b.put(end - 4, 3, "/", palette().muted);
-        self.head(b, end - 3, "Tx↑", 'T', end);
+    fn flow_head(&self, b: &mut Canvas, end: usize, y: usize, slot: usize) {
+        self.head(b, (end - 7, y, slot), "Rx↓", 'R', end - 8);
+        b.put(end - 4, y, "/", palette().muted);
+        self.head(b, (end - 3, y, slot), "Tx↑", 'T', end);
     }
 
     pub fn rates(&self, b: &mut Canvas, end: usize, y: usize, rx: u64, tx: u64) {
@@ -362,52 +317,93 @@ impl View {
         }
     }
 
+    /// Apps above, connections below. The details of one take the place of the other.
     pub fn overview(&self, b: &mut Canvas) {
-        let (w, h) = (b.w, b.h);
-        let lw = self.main(w);
-        let full = if h >= 34 { 12 } else { 8 };
-        let panel = self
-            .tween(
-                "panel",
-                if self.open[0] { full as f64 } else { 0. },
-                0.24,
-                0.,
-            )
-            .round() as usize;
-        let bottom = h - 2;
-        let gap = usize::from(panel > 1);
-        self.app_table(b, (0, 2, lw, (bottom - 2).saturating_sub(panel + gap)));
-        if panel > 1 {
-            self.details(b, (0, bottom - panel, lw, panel), bottom);
+        let (lw, rows, bottom) = (self.main(b.w), b.h - 4, b.h - 2);
+        let open = |slot: usize| {
+            let on = f64::from(u8::from(self.open[slot]));
+            self.tween(&format!("open {slot}"), on, 0.24, 0.)
+        };
+        let (apps, links) = (open(OVERVIEW), open(NETWORK));
+        if rows < 16 {
+            // Room for one table only: the one with the cursor.
+            let part = if self.tab == 0 { apps } else { links };
+            let full = 8.min(rows);
+            let panel = (part * full as f64).round() as usize;
+            let left = rows.saturating_sub(panel + usize::from(panel > 0));
+            if self.tab == 0 {
+                self.app_table(b, (0, 2, lw, left));
+            } else {
+                self.conn_table(b, (2, left, lw), true);
+            }
+            self.over(b, self.slot(), (bottom - full, full, lw), panel);
+            return;
+        }
+        let upper = rows / 2;
+        let (above, below) = ((2, upper - 1, lw), (2 + upper, rows - upper, lw));
+        self.app_table(b, (0, above.0, lw, above.1));
+        self.conn_table(b, below, true);
+        for (slot, part, place) in [(OVERVIEW, apps, below), (NETWORK, links, above)] {
+            let panel = (part * place.1 as f64).round() as usize;
+            self.over(b, slot, place, panel);
         }
     }
 
+    /// Details growing from the lower edge of their place until they fill it.
+    fn over(&self, b: &mut Canvas, slot: usize, (y, h, w): (usize, usize, usize), panel: usize) {
+        if panel == 0 {
+            return;
+        }
+        let top = y + h - panel;
+        b.floor = y + h;
+        for yy in top..y + h {
+            b.put(0, yy, &" ".repeat(w), palette().text);
+        }
+        if slot == OVERVIEW {
+            self.details(b, (0, top, w, h));
+        } else {
+            self.leaf(b, (0, top, w, h), self.link(&self.pick[NETWORK]));
+        }
+        b.floor = b.h;
+    }
+
     pub fn network(&self, b: &mut Canvas) {
-        let (w, h, p) = (b.w, b.h - 1, palette());
-        let lw = self.main(w);
+        let lw = self.main(b.w);
+        let sheet = self.sheet(b, (0, lw), self.link(&self.pick[NETWORK]));
+        self.conn_table(b, (2, (b.h - 4).saturating_sub(sheet), lw), false);
+    }
+
+    fn conn_table(&self, b: &mut Canvas, (y, h, lw): (usize, usize, usize), half: bool) {
+        let p = palette();
         let rows = self.conn_rows();
         let open = rows.iter().filter(|r| r.1.gone.is_none()).count();
-        self.sections(b, lw, &format!("{open} open"));
+        let note = format!("{open} open");
+        if half {
+            self.half(b, (y, lw), 1, &note);
+        } else {
+            self.sections(b, lw, &note);
+        }
+        let top = y + 1;
         let end = lw;
         let tr = end - 15;
         let trend = lw >= 100;
         let age = if trend { tr - 12 } else { tr };
         let st = age - 22;
         let remote = 22.min(lw / 4);
-        self.head(b, 2, "App", 'A', 5);
-        self.head(b, remote, "Remote", 'm', remote + 6);
-        self.head(b, st, "State", 'S', st + 5);
-        self.head(b, age - 3, "Age", 'e', age - 4);
+        let at = |x: usize| (x, top, NETWORK);
+        self.head(b, at(2), "App", 'A', 5);
+        self.head(b, at(remote), "Remote", 'm', remote + 6);
+        self.head(b, at(st), "State", 'S', st + 5);
+        self.head(b, at(age - 3), "Age", 'e', age - 4);
         if trend {
-            b.bold(tr - 10, 3, "Last 30s", p.muted);
+            b.bold(tr - 10, top, "Last 30s", p.muted);
         }
-        self.flow_head(b, end);
-        let sheet = self.sheet(b, (0, lw), self.link(&self.pick[1]));
-        let room = h.saturating_sub(5 + sheet);
-        let at = rows.iter().position(|r| r.0 == self.pick[1]).unwrap_or(0);
-        let skip = self.scroll(rows.len(), at, room);
+        self.flow_head(b, end, top, NETWORK);
+        let room = h.saturating_sub(2);
+        let at = rows.iter().position(|r| r.0 == self.pick[NETWORK]);
+        let skip = self.scroll(NETWORK, rows.len(), at.unwrap_or(0), room);
         for (j, (key, c, app, r)) in rows.iter().skip(skip).take(room).enumerate() {
-            let y = 4 + j;
+            let y = top + 1 + j;
             let dying = self.row(b, (0, y, lw), key, c.born, c.gone);
             let soft = |x: Color| mix(x, p.bg, dying.map_or(0., |t| 0.45 + 0.4 * t));
             let known = *app != "unknown";
@@ -417,7 +413,7 @@ impl View {
                 remote - 3,
                 if known { app } else { "-" },
                 soft(if known { p.app(app) } else { p.faint }),
-                *key == self.pick[1],
+                self.slot() == NETWORK && *key == self.pick[NETWORK],
             );
             let e = b.fit(
                 remote,
@@ -473,10 +469,11 @@ impl View {
         for y in 2..b.h - 2 {
             b.put(x - 2, y, "│", palette().faint);
         }
-        if self.page == OVERVIEW {
-            self.machine(b, x, b.w - x);
-        } else {
-            self.sockets(b, x, b.w - x);
+        let n = b.w - x;
+        match self.page {
+            OVERVIEW => self.machine(b, x, n),
+            PROCESSES => self.portrait(b, x, n),
+            _ => self.sockets(b, x, n),
         }
     }
 

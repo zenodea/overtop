@@ -2,7 +2,7 @@
 use super::{motion::*, world::*, *};
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ops::Deref,
 };
 
@@ -14,11 +14,11 @@ pub(super) struct View {
     pub shown: Option<World>,
     pub page: usize,
     pub tab: usize,
-    pub covered: bool, // by the list of keys
-    pub pick: [String; 5],
+    pub covered: bool,             // by the list of keys
+    pub pick: [String; 6],         // by slot, like everything per table
     pub side: [String; 2],         // what the two halves of System explain
-    pub open: [bool; 5],           // the details panel of each page
-    pub unfolded: HashSet<String>, // apps that show their processes
+    pub open: [bool; 6],           // the details of each
+    pub chosen: Cell<Option<u32>>, // the process the sidebar is about
     pub query: String,
     pub comet: Comet,
     pub tweens: RefCell<HashMap<String, Tween>>,
@@ -26,12 +26,19 @@ pub(super) struct View {
     pub page_hits: RefCell<Vec<(usize, usize)>>,
     pub tab_hits: RefCell<Vec<(usize, usize)>>,
     pub row_hits: RefCell<Vec<(usize, usize, usize, String)>>, // x, width, y, what
-    pub head_hits: RefCell<Vec<(usize, usize, char)>>,
+    pub head_hits: RefCell<Vec<Head>>,
     pub room: Cell<usize>,        // rows on screen
     pub top: [Cell<usize>; 9],    // first visible row of each page
-    orders: [(char, bool); 2],    // per table: the column letter, and whether it is reversed
+    orders: [(char, bool); 3],    // per table: the column letter, and whether it is reversed
     kept: HashMap<String, usize>, // the order of rows, kept still while the cursor moves
     settle: f64,                  // until when
+}
+/// Where a heading can be clicked, and the letter that does the same.
+pub(super) struct Head {
+    x: std::ops::Range<usize>,
+    y: usize,
+    slot: usize,
+    key: Option<char>,
 }
 impl Deref for View {
     type Target = World;
@@ -99,21 +106,6 @@ pub(super) fn span(secs: f64) -> String {
     }
 }
 
-/// One row of the app table: an app, or below it one of its processes.
-pub(super) struct Line<'a> {
-    pub key: String,
-    pub name: &'a String,
-    pub app: &'a Program,
-    pub process: Option<&'a Process>,
-}
-/// The app a row belongs to, and the process if the row is one.
-pub(super) fn member(key: &str) -> (&str, Option<u32>) {
-    match key.split_once('\u{1f}') {
-        Some((app, pid)) => (app, pid.parse().ok()),
-        None => (key, None),
-    }
-}
-
 impl View {
     pub fn new() -> Self {
         Self {
@@ -123,10 +115,10 @@ impl View {
             page: 0,
             tab: 0,
             covered: false,
-            pick: ["", "", "heat:CPU", "Microphone", ""].map(String::from),
+            pick: ["", "", "", "heat:CPU", "Microphone", ""].map(String::from),
             side: ["heat:CPU", "Hardware"].map(String::from),
-            open: [false; 5],
-            unfolded: HashSet::new(),
+            open: [false; 6],
+            chosen: Cell::new(None),
             query: String::new(),
             comet: Comet::default(),
             tweens: RefCell::default(),
@@ -137,15 +129,26 @@ impl View {
             head_hits: RefCell::default(),
             room: Cell::new(10),
             top: Default::default(),
-            orders: [('C', false), ('A', false)],
+            orders: [('C', false), ('C', false), ('A', false)],
             kept: HashMap::new(),
             settle: 0.,
         }
     }
+    /// Which table the cursor is in. The lower half of Overview is the one Network starts with.
+    pub fn slot(&self) -> usize {
+        match (self.page, self.tab) {
+            (OVERVIEW, 1) => NETWORK,
+            _ => self.page,
+        }
+    }
+    /// Apps and connections are lists. Other live pages are made of boxes.
+    pub fn listed(&self) -> bool {
+        self.page == OVERVIEW || (self.page, self.tab) == (NETWORK, 0)
+    }
     /// Start on something real: the busiest app, the first connection, a part that exists.
     pub fn settle_in(&mut self) {
         self.settle = 0.;
-        for page in [0, 1] {
+        for page in [OVERVIEW, NETWORK] {
             let keys = self.rows_of(page);
             if !keys.contains(&self.pick[page]) {
                 self.pick[page] = keys.into_iter().next().unwrap_or_default();
@@ -180,7 +183,7 @@ impl View {
             .iter()
             .filter(|(n, a)| self.matches(&[n, a.exe.rsplit('/').next().unwrap_or("")]))
             .collect();
-        let (by, flip) = self.orders[0];
+        let (by, flip) = self.orders[OVERVIEW];
         v.sort_by(|(m, a), (n, b)| {
             let o = match by {
                 'A' => m.to_lowercase().cmp(&n.to_lowercase()),
@@ -199,24 +202,6 @@ impl View {
         v
     }
 
-    pub fn lines(&self) -> Vec<Line<'_>> {
-        let mut all = vec![];
-        for (name, app) in self.app_rows() {
-            let line = |key, process| Line {
-                key,
-                name,
-                app,
-                process,
-            };
-            all.push(line(name.clone(), None));
-            if self.unfolded.contains(name) {
-                let mine = self.members(name);
-                all.extend(mine.map(|p| line(format!("{name}\u{1f}{}", p.pid), Some(p))));
-            }
-        }
-        all
-    }
-
     pub fn conn_rows(&self) -> Vec<(String, &Conn, &String, &String)> {
         let mut v: Vec<_> = self
             .conns
@@ -225,7 +210,7 @@ impl View {
             .map(|((a, r), c)| (format!("{a} {r}"), c, a, r))
             .collect();
         let local = |r: &str| r.starts_with("127.") || r.starts_with("[::1]");
-        let (by, flip) = self.orders[1];
+        let (by, flip) = self.orders[NETWORK];
         let home = |a: &str, r: &str| (a == "unknown", local(r), a.to_lowercase(), r.to_string());
         v.sort_by(|(_, c, a, r), (_, d, b, q)| {
             let o = match by {
@@ -245,8 +230,8 @@ impl View {
     }
 
     pub fn keys(&self) -> Vec<String> {
-        if self.page < 2 {
-            return self.rows_of(self.page);
+        if self.listed() {
+            return self.rows_of(self.slot());
         }
         let mut v: Vec<String> = self.row_hits.borrow().iter().map(|r| r.3.clone()).collect();
         v.dedup();
@@ -254,7 +239,7 @@ impl View {
     }
     fn rows_of(&self, page: usize) -> Vec<String> {
         match page {
-            0 => self.lines().into_iter().map(|l| l.key).collect(),
+            OVERVIEW => self.app_rows().into_iter().map(|r| r.0.clone()).collect(),
             _ => self.conn_rows().into_iter().map(|r| r.0).collect(),
         }
     }
@@ -273,11 +258,12 @@ impl View {
     }
 
     pub fn select(&mut self, name: String) {
-        if self.pick[self.page] != name {
+        let slot = self.slot();
+        if self.pick[slot] != name {
             if self.page == SYSTEM {
                 self.side[usize::from(!name.starts_with("heat:"))] = name.clone();
             }
-            let old = std::mem::replace(&mut self.pick[self.page], name);
+            let old = std::mem::replace(&mut self.pick[slot], name);
             self.comet.extend(&[old]);
         }
     }
@@ -291,30 +277,27 @@ impl View {
     }
 
     /// Vim's window: the cursor roams freely and the list scrolls only near an edge.
-    pub fn scroll(&self, len: usize, at: usize, room: usize) -> usize {
+    pub fn scroll(&self, slot: usize, len: usize, at: usize, room: usize) -> usize {
         let edge = 3.min(room.saturating_sub(1) / 2);
         let (low, high) = (
             (at + edge + 1).saturating_sub(room),
             at.saturating_sub(edge),
         );
-        let top = self.top[self.page]
+        let top = self.top[slot]
             .get()
             .clamp(low.min(high), high)
             .min(len.saturating_sub(room));
-        self.top[self.page].set(top);
-        self.room.set(room);
+        self.top[slot].set(top);
+        if slot == self.slot() {
+            self.room.set(room);
+        }
         top
     }
 
     /// h j k l. Lists move by row. Boxes move to the nearest one on that side.
     pub fn go(&mut self, dx: isize, dy: isize) {
-        if self.page < 2 {
-            if dy != 0 {
-                self.step(dy);
-            } else {
-                self.open[self.page] = dx > 0;
-            }
-            return;
+        if self.listed() {
+            return self.step(dy);
         }
         let mut boxes: Vec<(String, [isize; 4])> = vec![]; // left, right, top, bottom
         for (x, n, y, key) in self.row_hits.borrow().iter() {
@@ -324,7 +307,7 @@ impl View {
                 None => boxes.push((key.clone(), [l, r, y, y])),
             }
         }
-        let Some(&(_, [l, r, t, b])) = boxes.iter().find(|b| b.0 == self.pick[self.page]) else {
+        let Some(&(_, [l, r, t, b])) = boxes.iter().find(|b| b.0 == self.pick[self.slot()]) else {
             if let Some(first) = boxes.first() {
                 self.select(first.0.clone());
             }
@@ -353,7 +336,7 @@ impl View {
         if keys.is_empty() {
             return;
         }
-        if self.page < 2 {
+        if self.listed() {
             if self.tick >= self.settle {
                 self.kept = keys
                     .iter()
@@ -364,7 +347,7 @@ impl View {
             }
             self.settle = self.tick + 1.5;
         }
-        let from = keys.iter().position(|k| *k == self.pick[self.page]);
+        let from = keys.iter().position(|k| *k == self.pick[self.slot()]);
         let i = from.unwrap_or(0);
         let j = (i as isize + by).clamp(0, keys.len() as isize - 1) as usize;
         if from == Some(j) {
@@ -402,6 +385,21 @@ impl View {
         b.right(x + n, y, note, p.muted);
     }
 
+    /// The title of one half of Overview, lit while the cursor is in it.
+    pub fn half(&self, b: &mut Canvas, (y, w): (usize, usize), tab: usize, note: &str) {
+        let title = tabs(OVERVIEW)[tab];
+        self.section(b, 0, y, w, title, note);
+        if self.tab == tab {
+            b.bold(2, y, title, palette().accent);
+        }
+        self.head_hits.borrow_mut().push(Head {
+            x: 0..w,
+            y,
+            slot: [OVERVIEW, NETWORK][tab],
+            key: None,
+        });
+    }
+
     /// The names of a page's sections instead of one title, with the current one lit.
     pub fn sections(&self, b: &mut Canvas, w: usize, note: &str) {
         let p = palette();
@@ -426,24 +424,34 @@ impl View {
     }
 
     /// A column heading. Its lit letter is the key that sorts by it, and it can be clicked.
-    pub fn head(&self, b: &mut Canvas, x: usize, label: &str, key: char, arrow: usize) {
+    pub fn head(
+        &self,
+        b: &mut Canvas,
+        (x, y, slot): (usize, usize, usize),
+        label: &str,
+        key: char,
+        arrow: usize,
+    ) {
         let p = palette();
-        let (by, flip) = self.orders[self.page];
+        let (by, flip) = self.orders[slot];
         for (i, c) in label.chars().enumerate() {
             let lit = by == key || label.find(key) == Some(i);
             b.bold(
                 x + i,
-                3,
+                y,
                 c.encode_utf8(&mut [0; 4]),
                 if lit { p.accent } else { p.text },
             );
         }
         if by == key {
-            b.bold(arrow, 3, if flip { "▴" } else { "▾" }, p.accent);
+            b.bold(arrow, y, if flip { "▴" } else { "▾" }, p.accent);
         }
-        self.head_hits
-            .borrow_mut()
-            .push((x, x + label.chars().count(), key));
+        self.head_hits.borrow_mut().push(Head {
+            x: x..x + label.chars().count(),
+            y,
+            slot,
+            key: Some(key),
+        });
     }
 
     /// Cursor, its fading trail, the flash of a new row and the countdown of a closed one.
@@ -472,7 +480,7 @@ impl View {
             };
             b.fill(x, y, n, tone);
         }
-        if self.pick[self.page] == key {
+        if self.pick[self.slot()] == key {
             b.fill(x, y, n, p.select);
             b.put(x, y, "▌", p.accent);
         }
@@ -486,30 +494,13 @@ impl View {
 
     /// The lit letters of the table on screen. Pressing one sorts by it, again reverses.
     pub fn columns(&self) -> &'static str {
-        ["ACMURTD", "AmSeRT"].get(self.page).unwrap_or(&"")
+        ["ACMURTD", "", "AmSeRT"].get(self.slot()).unwrap_or(&"")
     }
 
     /// The processes that make up one app.
     pub fn members(&self, app: &str) -> impl Iterator<Item = &Process> {
         let mine = self.family.get(app).into_iter().flatten();
         mine.filter_map(|&i| self.snap.processes.get(i))
-    }
-    /// Show or hide the processes of the app under the cursor. Hiding lands on the app.
-    pub fn unfold(&mut self, on: bool) -> bool {
-        let app = member(&self.pick[OVERVIEW]).0.to_string();
-        if on {
-            return self.members(&app).nth(1).is_some() && self.unfolded.insert(app);
-        }
-        let had = self.unfolded.remove(&app);
-        self.select(app);
-        had
-    }
-    /// A process that ended leaves the cursor on its app.
-    pub fn mend(&mut self) {
-        let (app, pid) = member(&self.pick[OVERVIEW]);
-        if pid.is_some_and(|pid| !self.members(app).any(|p| p.pid == pid)) {
-            self.pick[OVERVIEW] = app.into();
-        }
     }
     /// The first socket of a connection row.
     pub fn socket(&self, key: &str) -> Option<&Connection> {
@@ -524,7 +515,7 @@ impl View {
     }
     /// Where the cursor is in the list on screen.
     pub fn place(&self) -> usize {
-        let pick = self.pick.get(self.page);
+        let pick = self.pick.get(self.slot());
         let keys = self.keys();
         keys.iter().position(|k| Some(k) == pick).unwrap_or(0)
     }
@@ -536,14 +527,14 @@ impl View {
             'b' => self.room.get(),
             _ => return,
         };
-        self.top[self.page].set(at.saturating_sub(up));
+        self.top[self.slot()].set(at.saturating_sub(up));
     }
     pub fn click(&mut self, x: usize, y: usize) {
         let heads = self.head_hits.borrow();
         let head = heads
             .iter()
-            .find(|h| y == 3 && (h.0..h.1).contains(&x))
-            .map(|h| h.2);
+            .find(|h| y == h.y && h.x.contains(&x))
+            .map(|h| (h.slot, h.key));
         drop(heads);
         let rows = self.row_hits.borrow();
         let row = rows
@@ -551,14 +542,23 @@ impl View {
             .find(|r| r.2 == y && (r.0..r.0 + r.1).contains(&x));
         let name = row.map(|r| r.3.clone());
         drop(rows);
-        if let Some(c) = head {
-            self.order(c);
+        if let Some((slot, key)) = head {
+            self.tab = usize::from(self.page == OVERVIEW && slot == NETWORK);
+            if let Some(key) = key {
+                self.order(key);
+            }
         } else if let Some(name) = name {
+            if self.page == OVERVIEW {
+                self.tab = usize::from(!self.apps.contains_key(&name));
+            }
             self.select(name);
         }
     }
     pub fn order(&mut self, c: char) {
-        let o = &mut self.orders[self.page];
+        let o = {
+            let slot = self.slot();
+            &mut self.orders[slot]
+        };
         *o = (c, o.0 == c && !o.1);
         self.settle = 0.;
     }

@@ -2,7 +2,7 @@
 use super::{view::*, world::*, *};
 
 const SMALLEST: (usize, usize) = (80, 24);
-const SHORT: [&str; 7] = ["Over", "Net", "Sys", "Priv", "Graph", "Hist", "Set"];
+const SHORT: [&str; 8] = ["Over", "Proc", "Net", "Sys", "Priv", "Graph", "Hist", "Set"];
 
 pub(super) fn line(c: &mut Canvas, x: usize, y: usize, n: usize, text: &str, style: Style) {
     if width(text) <= n {
@@ -150,7 +150,7 @@ impl View {
         let lead = used.iter().find(|d| d.resource == "Input").or(used.first());
         let sign = lead.map_or(p.ok, |d| p.on(&d.resource));
         // A device in use is the news, unless what is on screen is not the present.
-        let (text, tone) = match lead {
+        let (mut text, tone) = match lead {
             Some(d) if status.1 == Good => {
                 let what: Vec<_> = used
                     .iter()
@@ -161,7 +161,7 @@ impl View {
             }
             _ => (status.0.to_string(), p.tone(status.1)),
         };
-        let right = width(&text) + width(clock) + 6;
+        let mut right = width(&text) + width(clock) + 6;
 
         // Names shrink before anything disappears.
         let name = |i: usize, level: usize| match level {
@@ -170,14 +170,24 @@ impl View {
             3 => SHORT[i].into(),
             _ => String::new(),
         };
-        let dot = |i: usize| (i == PRIVACY && lead.is_some()) || (i == HISTORY && findings);
-        // The settings only show up while they are open.
-        let count = if self.page == SETTINGS { 7 } else { 6 };
+        let dot = |i: usize| (i == PRIVACY && lead.is_some()) || (i == OVERVIEW && findings);
+        // History and the settings only show up while they are open.
+        let open = Some(self.page).filter(|page| *page >= HISTORY);
+        let shown: Vec<usize> = (0..HISTORY).chain(open).collect();
         let gap = |level: usize| if level == 0 { 3 } else { 2 };
         let long = |level: usize| {
-            let tabs = (0..count).map(|i| width(&name(i, level)) + 2 + 2 * usize::from(dot(i)));
-            tabs.sum::<usize>() + count * gap(level) + if level < 2 { 15 } else { 1 }
+            let tabs = shown
+                .iter()
+                .map(|&i| width(&name(i, level)) + 2 + 2 * usize::from(dot(i)));
+            tabs.sum::<usize>() + shown.len() * gap(level) + if level < 2 { 15 } else { 1 }
         };
+        // The tabs need their names more than the note needs the app.
+        if long(3) + right > w
+            && let Some((_, what)) = text.split_once(" · ")
+        {
+            text = what.into();
+            right = width(&text) + width(clock) + 6;
+        }
         let level = (0..5).find(|l| long(*l) + right <= w).unwrap_or(4);
         let mut x = if level < 2 {
             c.bold(1, 0, "overtop", p.accent) + 4
@@ -186,12 +196,12 @@ impl View {
         };
         let mut hits = vec![];
         let mut mark = (0, 0);
-        for i in 0..count {
+        for &i in &shown {
             let (on, start) = (i == self.page, x);
-            let key = if i == SETTINGS {
-                ",".into()
-            } else {
-                (i + 1).to_string()
+            let key = match i {
+                HISTORY => "a".into(),
+                SETTINGS => ",".into(),
+                _ => (i + 1).to_string(),
             };
             x = c.ink(x, 0, &key, if on { p.accent } else { p.faint }, on) + 1;
             x = c.ink(
@@ -257,7 +267,7 @@ impl View {
             ("gg G", "first, last"),
             ("zt zz zb", "row to top, mid, end"),
             ("H L 1-6", "switch tab"),
-            ("s", "next section"),
+            ("s", "next section, table"),
             (",", "settings"),
         ];
         const LOOK: [(&str, &str); 9] = [
@@ -271,7 +281,8 @@ impl View {
             ("c", "what can be seen"),
             ("click", "tab, row or heading"),
         ];
-        const TIME: [(&str, &str); 4] = [
+        const TIME: [(&str, &str); 5] = [
+            ("a", "all that happened"),
             ("space", "freeze, back to live"),
             ("t", "timeline"),
             ("← →", "step in the past"),
@@ -352,7 +363,7 @@ impl App {
             return self.view.help(c);
         }
         match self.page {
-            OVERVIEW if self.tab == 0 => self.view.overview(c),
+            OVERVIEW => self.view.overview(c),
             NETWORK if self.tab == 0 => self.view.network(c),
             SYSTEM if self.tab == 0 => self.view.system(c),
             PRIVACY => self.view.privacy(c),
@@ -421,7 +432,6 @@ impl App {
         if !self.query.is_empty() {
             keys.extend([("/", filter.as_str()), ("esc", "clear")]);
         }
-        let child = view::member(&self.view.pick[OVERVIEW]).1.is_some();
         if let Some(d) = &self.dialog {
             keys.push(("j k", "move"));
             if d.max_scroll > 0 {
@@ -429,9 +439,8 @@ impl App {
             }
             keys.push(("esc", "close"));
         } else if self.live() {
-            let open = self.view.open[self.page];
+            let open = self.view.open[self.view.slot()];
             keys.extend(match self.page {
-                OVERVIEW if child => vec![("j k", "move"), ("h", "fold"), ("enter", "inspect")],
                 OVERVIEW | NETWORK if open => {
                     vec![("j k", "move"), ("h", "close"), ("i", "inspect")]
                 }
@@ -447,17 +456,22 @@ impl App {
                 "inspect"
             };
             keys.push(("j k", "move"));
-            if self.page < 2 {
+            if self.page <= NETWORK {
                 keys.extend([("l", "open"), ("A-Z", "sort")]);
             } else {
                 keys.push(("enter", enter));
             }
         }
         if tabs(self.page).len() > 1 {
-            keys.push(("s", "section"));
+            let what = if self.page == OVERVIEW {
+                "other table"
+            } else {
+                "section"
+            };
+            keys.push(("s", what));
         }
         keys.push(("?", "keys"));
-        if self.page == OVERVIEW && (child || self.tab > 0) {
+        if self.page == PROCESSES {
             keys.push(("!", "act"));
         }
         if (self.page, self.tab) == (HISTORY, 1) {

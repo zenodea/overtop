@@ -188,7 +188,8 @@ impl App {
                 c.bold(at, 3, if turned { "▴" } else { "▾" }, p.accent);
             }
         }
-        let start = v.scroll(count, sel, room);
+        let start = v.scroll(v.slot(), count, sel, room);
+        v.chosen.set(t.rows.get(sel).and_then(|r| r.pid));
         for (j, r) in t.rows.iter().skip(start).take(room).enumerate() {
             let (y, on) = (4 + j, j + start == sel);
             let glow = v.glow(&self.trail_key(j + start));
@@ -332,8 +333,8 @@ mod tests {
     #[test]
     fn header_letters_and_clicks_target_the_same_sortable_columns() {
         let mut app = app();
-        for (page, tab) in (1..=3)
-            .map(|i| (OVERVIEW, i))
+        for (page, tab) in (0..=2)
+            .map(|i| (PROCESSES, i))
             .chain((1..=5).map(|i| (NETWORK, i)))
         {
             app.change(page, tab);
@@ -359,7 +360,7 @@ mod tests {
     #[test]
     fn sorting_uses_exact_values_and_keeps_missing_last() {
         let mut app = app();
-        app.change(OVERVIEW, 1);
+        app.change(PROCESSES, 0);
         for (pid, cpu) in [(1, Some(2.01)), (2, Some(2.02)), (3, None), (4, Some(0.))] {
             app.update.snapshot.processes.push(Process {
                 pid,
@@ -377,7 +378,7 @@ mod tests {
     #[test]
     fn compact_process_table_aligns_numbers_and_keeps_state() {
         let mut app = app();
-        app.change(OVERVIEW, 1);
+        app.change(PROCESSES, 0);
         app.update.snapshot.processes.push(Process {
             pid: 1234567,
             cpu: Some(5.2),

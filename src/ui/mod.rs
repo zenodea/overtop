@@ -73,7 +73,7 @@ struct App {
     ready: Option<Table>,
     pending_key: Option<char>, // the first key of gg, gt, zz
     help: bool,
-    back: usize, // the page the settings were opened from
+    back: usize, // the page that history or the settings were opened from
     filter_column: Option<usize>,
     dialog: Option<Dialog>,
     timeline: Option<timeline::Timeline>,
@@ -138,7 +138,6 @@ impl App {
             self.view
                 .live
                 .ingest(latest.snapshot.clone(), &latest.events);
-            self.view.mend();
             if self.frames.len() > 90 {
                 self.frames.pop_front();
             }
@@ -195,7 +194,7 @@ impl App {
             self.filter_column = None;
             self.set_query(String::new());
         }
-        if page == SETTINGS && self.page != SETTINGS {
+        if page >= HISTORY && self.page < HISTORY {
             self.back = self.page;
         }
         (self.page, self.tab) = (page, tab);
@@ -204,19 +203,29 @@ impl App {
         self.view.calm_down();
         self.dialog = None;
     }
-    /// The first section of a page that moves on its own, with boxes or an unfolding list.
+    /// A page that moves on its own, with boxes or lists of apps and connections.
     fn live(&self) -> bool {
-        self.page < HISTORY && self.tab == 0
+        match self.page {
+            PROCESSES => false,
+            NETWORK => self.tab == 0,
+            page => page < HISTORY,
+        }
     }
-    /// To the next tab, or the one before. The settings sit past the end.
+    /// To the next tab, or the one before.
     fn turn(&mut self, forward: bool) {
         let page = match (self.page, forward) {
-            (SETTINGS | HISTORY, true) => 0,
-            (0 | SETTINGS, false) => HISTORY,
+            (GRAPHS.., true) => 0,
+            (0 | HISTORY.., false) => GRAPHS,
             (page, true) => page + 1,
             (page, false) => page - 1,
         };
         self.change(page, 0);
+    }
+    /// The cursor jumps between the two tables of Overview. Both keep their place.
+    fn focus(&mut self, tab: usize) {
+        self.leave();
+        (self.tab, self.view.tab) = (tab, tab);
+        self.dialog = None;
     }
     fn set_query(&mut self, text: String) {
         self.index = 0;
@@ -426,12 +435,10 @@ impl App {
     /// Everything known about the thing under the cursor of a live page.
     fn inspect_live(&mut self) -> Result<(), String> {
         let s = &self.update.snapshot;
-        let pick = self.view.pick[self.page].as_str();
-        let dialog = match self.page {
+        let pick = self.view.pick[self.view.slot()].as_str();
+        let dialog = match self.view.slot() {
             OVERVIEW => {
-                let (app, pid) = view::member(pick);
-                let mut mine = self.view.members(app);
-                let p = mine.find(|p| pid.is_none_or(|pid| p.pid == pid));
+                let p = self.view.members(pick).next();
                 p.map(|p| self.process_dialog(p))
             }
             NETWORK => self.view.socket(pick).map(|c| self.connection_dialog(c)),
@@ -449,31 +456,18 @@ impl App {
     /// The one process an action would hit. Never a group.
     fn target(&self) -> Option<Process> {
         if self.live() {
-            let (app, pid) = view::member(&self.view.pick[OVERVIEW]);
-            let mut mine = self.view.members(app);
-            return match pid {
-                _ if self.page != OVERVIEW => None,
-                Some(pid) => mine.find(|p| p.pid == pid).cloned(),
-                None => mine.next().filter(|_| mine.next().is_none()).cloned(),
-            };
+            if self.view.slot() != OVERVIEW {
+                return None;
+            }
+            let mut mine = self.view.members(&self.view.pick[OVERVIEW]);
+            return mine.next().filter(|_| mine.next().is_none()).cloned();
         }
         let pid = self.current()?.pid?;
         self.update.snapshot.process(pid).cloned()
     }
-    /// Enter and l: an app opens its details and its processes, a process all about itself.
-    fn enter(&mut self) -> Result<(), String> {
-        if self.page == OVERVIEW {
-            if view::member(&self.view.pick[OVERVIEW]).1.is_some() {
-                return self.inspect();
-            }
-            self.view.unfold(true);
-        }
-        self.view.open[self.page] = self.page != GRAPHS;
-        Ok(())
-    }
     fn inspect(&mut self) -> Result<(), String> {
         if self.live() {
-            self.view.open[self.page] = false;
+            self.leave();
             return self.inspect_live();
         }
         let table = self.table();
@@ -516,7 +510,7 @@ impl App {
     /// What the cursor is on, so that an open panel can follow it.
     fn under(&self) -> Option<String> {
         if self.live() {
-            return self.view.pick.get(self.page).cloned();
+            return self.view.pick.get(self.view.slot()).cloned();
         }
         self.current().map(|r| self.identity(&r))
     }
@@ -636,6 +630,8 @@ impl App {
             Char('H') | BackTab => self.turn(false),
             Char('s') => self.across(1, true),
             Char(',') if self.page == SETTINGS => self.change(self.back, 0),
+            Char('a') if self.page == HISTORY => self.change(self.back, 0),
+            Char('a') => self.change(HISTORY, 0),
             Char(',') => self.change(SETTINGS, 0),
             Char('c') => self.change(SETTINGS, 2),
             Char(' ') => {
@@ -662,9 +658,7 @@ impl App {
             }
             Char('!') => {
                 self.check_live()?;
-                let p = self
-                    .target()
-                    .ok_or("Open the app with l and pick one process")?;
+                let p = self.target().ok_or("Pick one process in Processes")?;
                 self.ask(Prompt::Action(p));
             }
             Char('d') if (self.page, self.tab) == (HISTORY, 1) => {
@@ -683,21 +677,21 @@ impl App {
             Char(c @ ('g' | 'z')) => self.pending_key = Some(c),
             Char('i') => self.inspect()?,
             Enter if !self.live() => self.inspect()?,
-            Enter if self.view.open[self.page] && !self.on_process() => self.leave(),
-            Enter => self.enter()?,
-            Esc if self.live() && (self.view.open[self.page] || self.on_process()) => self.leave(),
-            Esc if self.page == SETTINGS && self.query.is_empty() => self.change(self.back, 0),
+            Enter if self.view.open[self.view.slot()] => self.leave(),
+            Enter => self.open(),
+            Esc if self.live() && self.view.open[self.view.slot()] => self.leave(),
+            Esc if self.page >= HISTORY && self.query.is_empty() => self.change(self.back, 0),
             Esc => {
                 self.filter_column = None;
                 self.set_query(String::new());
             }
             Left | Right if self.mode != Mode::Live => self.step(key == Right)?,
-            Left | Char('h') if self.page < 2 && (self.dialog.is_some() || !self.live()) => {
+            Left | Char('h') if self.page <= NETWORK && (self.dialog.is_some() || !self.live()) => {
                 self.dialog = None;
             }
             Left | Char('h') => self.across(-1, false),
-            Right | Char('l') if self.page < 2 && self.live() => self.enter()?,
-            Right | Char('l') if self.page < 2 => self.inspect()?,
+            Right | Char('l') if self.view.listed() => self.open(),
+            Right | Char('l') if self.page <= NETWORK => self.inspect()?,
             Right | Char('l') => self.across(1, false),
             Up | Char('k') | ScrollUp => self.down(-1),
             Down | Char('j') | ScrollDown => self.down(1),
@@ -713,21 +707,20 @@ impl App {
         }
         Ok(false)
     }
-    fn on_process(&self) -> bool {
-        self.page == OVERVIEW && view::member(&self.view.pick[OVERVIEW]).1.is_some()
+    /// Enter and l: what there is to know about the thing under the cursor.
+    fn open(&mut self) {
+        self.view.open[self.view.slot()] = self.page != GRAPHS;
     }
-    /// Close the details, and fold an app's processes away.
     fn leave(&mut self) {
-        if self.page == OVERVIEW {
-            self.view.unfold(false);
-        }
-        self.view.open[self.page] = false;
+        self.view.open[self.view.slot()] = false;
     }
     fn across(&mut self, by: isize, section: bool) {
-        if section || self.page >= HISTORY {
+        if section && self.page == OVERVIEW {
+            self.focus(1 - self.tab);
+        } else if section || self.page >= HISTORY {
             let n = tabs(self.page).len() as isize;
             self.change(self.page, (self.tab as isize + by).rem_euclid(n) as usize);
-        } else if self.page < 2 {
+        } else if self.view.listed() {
             self.leave();
         } else {
             self.view.go(by, 0);
@@ -769,10 +762,10 @@ impl App {
             let hits = self.view.page_hits.borrow();
             let hit = hits.iter().position(|h| within(&h));
             drop(hits);
-            if let Some(page) = hit {
+            if let Some(page) = hit.filter(|&page| page < HISTORY) {
                 self.change(page, 0);
             }
-        } else if y == 2 {
+        } else if y == 2 && self.page != OVERVIEW {
             let hits = self.view.tab_hits.borrow();
             let hit = hits.iter().position(|h| within(&h));
             drop(hits);
@@ -780,7 +773,12 @@ impl App {
                 self.change(self.page, tab);
             }
         } else if self.live() {
+            let was = self.tab;
             self.view.click(x, y);
+            if self.view.tab != was {
+                self.view.open = [false; 6];
+                self.tab = self.view.tab;
+            }
         } else if (4..4 + self.view.room.get()).contains(&y) {
             let to = self.view.top[self.page].get() + y - 4;
             self.step_rows(to as isize - self.index as isize);

@@ -686,7 +686,7 @@ impl View {
     /// the right.
     pub fn sheet(&self, b: &mut Canvas, (x, w): (usize, usize), l: Option<Panel>) -> usize {
         let full = if b.h >= 34 { 12 } else { 9 };
-        let on = self.open[self.page];
+        let on = self.open[self.slot()];
         let panel = self
             .tween("sheet", if on { full as f64 } else { 0. }, 0.24, 0.)
             .round() as usize;
@@ -699,15 +699,27 @@ impl View {
         for yy in y - 1..bottom {
             b.put(x, yy, &" ".repeat(w), p.text);
         }
+        self.leaf(b, (x, y, w, full), l);
+        b.floor = b.h;
+        panel + 1
+    }
+
+    /// What is written on it.
+    pub fn leaf(
+        &self,
+        b: &mut Canvas,
+        (x, y, w, full): (usize, usize, usize, usize),
+        l: Option<Panel>,
+    ) {
+        let p = palette();
         let Some(l) = l else {
             self.section(b, x, y, w, "Details", "closed");
-            b.floor = b.h;
-            return panel + 1;
+            return;
         };
         self.section(b, x, y, w, &l.title, &l.head);
         let cells = grid(2, 2, x + 2, w - 2, 4);
         let ((_, lx, n), (_, rx, rn)) = (cells[0], cells[1]);
-        let top = y + if full == 12 { 2 } else { 1 };
+        let top = y + if full >= 12 { 2 } else { 1 };
         let rows = y + full - top;
         b.put(lx, top, l.label, p.muted);
         b.right(
@@ -741,24 +753,15 @@ impl View {
         for (i, f) in l.facts.iter().take(rows).enumerate() {
             self.fact_line(b, (rx, top + i, rn), f, &format!("sheet {}", l.title));
         }
-        b.floor = b.h;
-        panel + 1
     }
 
     /// Two equal halves: load and traffic as graphs, facts and connections below. Every
     /// number and graph keeps moving while it is open.
-    pub fn details(
-        &self,
-        b: &mut Canvas,
-        (x, y, w, h): (usize, usize, usize, usize),
-        bottom: usize,
-    ) {
+    pub fn details(&self, b: &mut Canvas, (x, y, w, h): (usize, usize, usize, usize)) {
         let p = palette();
-        let name = member(&self.pick[0]).0;
-        b.floor = bottom;
+        let name = self.pick[OVERVIEW].as_str();
         let Some(a) = self.apps.get(name) else {
             self.section(b, x, y, w, name, "not running");
-            b.floor = b.h;
             return;
         };
         self.section(
@@ -769,10 +772,10 @@ impl View {
             name,
             &a.exe.chars().take(w * 2 / 3).collect::<String>(),
         );
-        let air = usize::from(h >= 12 || bottom > 32); // room for blank lines
+        let air = usize::from(h >= 12); // room for blank lines
         let cells = grid(2, 2, x + 2, w - 2, 4);
         let ((_, lx, n), (_, gx, gn)) = (cells[0], cells[1]);
-        let gh = if air == 1 { 4 } else { 2 };
+        let gh = (h.saturating_sub(6 + 2 * air) / 2 * 2).clamp(2, 10);
         let top = y + 1 + air;
         let peak = a.trend.iter().map(|v| v.1).fold(10., f64::max);
         let e = b.bold(lx, top, "CPU ", p.text);
@@ -852,6 +855,143 @@ impl View {
         }
         if hosts.len() > 4 {
             b.put(gx, top + 3, &format!("{} more", hosts.len() - 3), p.muted);
+        }
+    }
+
+    /// Beside the processes: the one under the cursor, as it is right now.
+    pub fn portrait(&self, b: &mut Canvas, x: usize, n: usize) {
+        let (p, bottom) = (palette(), b.h - 2);
+        let s = &self.snap;
+        let Some(q) = self.chosen.get().and_then(|pid| s.process(pid)) else {
+            self.section(b, x, 2, n, "Process", "");
+            b.put(x + 2, 3, "Nothing picked", p.faint);
+            return;
+        };
+        b.floor = bottom;
+        let title: String = q.name.chars().take(n - 14).collect();
+        self.section(b, x, 2, n, &title, &q.pid.to_string());
+        let cpu = q.cpu.unwrap_or(0.);
+        let gh = if bottom >= 34 { 6 } else { 4 };
+        let e = b.bold(x + 2, 3, "CPU ", p.text);
+        b.bold(e, 3, &format!("{cpu:.1}%"), p.heat(cpu / 100.));
+        if let Some((_, track)) = self.tracks.get(&q.pid) {
+            let peak = track.iter().map(|v| v.1).fold(0., f64::max);
+            b.right(x + n, 3, &format!("peak {peak:.0}%"), p.muted);
+            let top = peak.max(5.) * 1.1;
+            let top = self.tween(&format!("track {}", q.pid), top, 0.6, top);
+            let area = (x + 2, 4, n - 2, gh);
+            self.wave(b, area, track, 60., top, &|_| p.app(&q.name), false, false);
+        }
+        let pair = |a: Option<u64>, z: Option<u64>| match (a, z) {
+            (None, None) => "-".into(),
+            (a, z) => [a, z].map(|v| amount(v.unwrap_or(0) as f64)).join("/"),
+        };
+        let state = match q.state.as_str() {
+            "R" => "running",
+            "S" | "I" => "waiting",
+            "D" => "waiting for a disk",
+            "T" | "t" => "paused",
+            "Z" => "ended, not cleaned up",
+            other => other,
+        };
+        let part = q.ram as f64 / s.hardware.ram_total.max(1) as f64;
+        let quiet = |text: &str| if text == "-" { p.faint } else { p.text };
+        let (disk, net) = (pair(q.read_bps, q.write_bps), pair(q.rx_bps, q.tx_bps));
+        let mut facts = vec![
+            fact(
+                "State",
+                state,
+                if state == "running" { p.ok } else { p.text },
+            ),
+            bar_of("Memory", amount(q.ram as f64), p.ram, part, 1.),
+            fact("Threads", q.threads.to_string(), p.text),
+            fact("Disk r/w", disk.as_str(), quiet(&disk)),
+            fact("Network ↓/↑", net.as_str(), quiet(&net)),
+        ];
+        if q.start > 0 {
+            facts.push(fact("Running for", data::age(s.at - q.start), p.text));
+        }
+        let mut y = 5 + gh;
+        for f in &facts {
+            self.fact_line(b, (x + 2, y, n - 2), f, "portrait");
+            y += 1;
+        }
+        // Where it comes from: the last few parents, each one step further in.
+        let mut line = vec![q];
+        while let Some(up) = s.process(line[line.len() - 1].ppid)
+            && line.len() < 5
+            && line.iter().all(|c| c.pid != up.pid)
+        {
+            line.push(up);
+        }
+        let below = s
+            .processes
+            .iter()
+            .filter(|c| c.ppid == q.pid && c.pid != q.pid);
+        let note = match below.count() {
+            0 => String::new(),
+            1 => "1 child".into(),
+            k => format!("{k} children"),
+        };
+        y += 1;
+        if y + 1 < bottom {
+            self.section(b, x, y, n, "Started by", &note);
+        }
+        for (i, c) in line.iter().rev().enumerate() {
+            y += 1;
+            let lead = match i {
+                0 => String::new(),
+                _ => format!("{}└ ", "  ".repeat(i - 1)),
+            };
+            let e = b.put(x + 2, y, &lead, p.faint);
+            let me = c.pid == q.pid;
+            let tone = if me { p.app(&c.name) } else { p.muted };
+            b.fit(e, y, (x + n).saturating_sub(e), &c.name, tone, me);
+        }
+        y += 2;
+        let mut links: Vec<_> = s
+            .connections
+            .iter()
+            .filter(|c| c.pid == Some(q.pid) && !matches!(c.state.as_str(), "LISTEN" | "UNCONN"))
+            .collect();
+        links.sort_by_key(|c| std::cmp::Reverse(c.rx_bps.unwrap_or(0) + c.tx_bps.unwrap_or(0)));
+        let mut held: Vec<_> = s.access.iter().filter(|a| a.pid == Some(q.pid)).collect();
+        held.dedup_by(|a, z| a.resource == z.resource);
+        // Devices are the rarer news, so they always keep their place.
+        let keep = if held.is_empty() { 0 } else { held.len() + 2 };
+        if y + 1 < bottom {
+            let note = links.len().to_string();
+            self.section(
+                b,
+                x,
+                y,
+                n,
+                "Connections",
+                if links.is_empty() { "" } else { &note },
+            );
+            y += 1;
+            if links.is_empty() {
+                b.put(x + 2, y, "none", p.faint);
+                y += 1;
+            }
+            let room = bottom.saturating_sub(y + keep).max(1);
+            for c in links.iter().take(room) {
+                b.fit(x + 2, y, n.saturating_sub(14), &c.remote, p.rx, false);
+                let flow = |v: Option<u64>| v.unwrap_or(0);
+                self.rates(b, x + n, y, flow(c.rx_bps), flow(c.tx_bps));
+                y += 1;
+            }
+            y += 1;
+        }
+        if !held.is_empty() && y + 1 < bottom {
+            self.section(b, x, y, n, "Devices", "");
+            for a in held {
+                y += 1;
+                b.put(x + 2, y, &a.resource, p.text);
+                let calm = calm(&a.resource, &a.app);
+                let tone = if calm { p.muted } else { p.on(&a.resource) };
+                b.right(x + n, y, &span((s.at - a.since) as f64), tone);
+            }
         }
         b.floor = b.h;
     }
