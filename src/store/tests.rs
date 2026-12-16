@@ -1,0 +1,230 @@
+use super::*;
+use crate::model::Process;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "overtop-store-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> PathBuf {
+        self.0.join("history/db.sqlite3")
+    }
+    fn writer(&self) -> Store {
+        Store::open(&self.path(), true).unwrap()
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn snapshot(at: i64) -> Snapshot {
+    Snapshot {
+        at,
+        processes: vec![Process {
+            pid: 9,
+            name: "Éditeur 🎤".into(),
+            ..Process::default()
+        }],
+        ..Snapshot::default()
+    }
+}
+
+#[test]
+fn wal_readonly_and_filters() {
+    let dir = Temp::new();
+    let path = dir.path();
+    assert!(Store::open(&path, false).is_err());
+    assert!(!path.exists());
+    let mut writer = dir.writer();
+    assert_eq!(
+        fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let mut reader = Store::open(&path, false).unwrap();
+    let cfg = Settings::default();
+    assert!(reader.clear("all").is_err());
+    assert!(reader.save(&snapshot(1), &[], &cfg).is_err());
+    reader.db.exec("BEGIN", &[]).unwrap();
+    assert_eq!(reader.snapshot(10).unwrap(), None);
+    let mut first = Event::new(10, "privacy", "opened", "Microphone");
+    first.level = "warning".into();
+    first.app = "Éditeur".into();
+    first.detail = "name: ' OR 1=1; --".into();
+    let events = [
+        first.clone(),
+        Event::new(10, "privacy", "closed", "Screen"),
+        Event::new(11, "network", "started", "Connection"),
+    ];
+    writer.save(&snapshot(11), &events, &cfg).unwrap();
+    // A pinned WAL reader can finish its old view without blocking publication.
+    assert_eq!(reader.snapshot(11).unwrap(), None);
+    reader.db.exec("COMMIT", &[]).unwrap();
+    assert_eq!(reader.snapshot(11).unwrap(), Some(snapshot(11)));
+    assert_eq!(
+        reader.events(10, 11, "", "", 3).unwrap(),
+        events.iter().rev().cloned().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        reader.events(10, 10, "privacy", "", 1).unwrap(),
+        vec![events[1].clone()]
+    );
+    assert_eq!(
+        reader.events(10, 10, "privacy", "éDI", 1).unwrap(),
+        vec![first.clone()]
+    );
+    assert_eq!(
+        reader
+            .events_with_level(10, 11, "", "", "warning", 1)
+            .unwrap(),
+        vec![first]
+    );
+    assert!(
+        reader
+            .events(10, 11, "' OR 1=1; --", "", 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(reader.events(10, 11, "", "", 0).unwrap().is_empty());
+    drop(reader);
+    drop(writer);
+    assert_eq!(
+        Store::open(&path, false).unwrap().snapshot(12).unwrap(),
+        Some(snapshot(11))
+    );
+}
+
+#[test]
+fn sampling_time_travel_and_cleanup() {
+    let dir = Temp::new();
+    let mut store = dir.writer();
+    let cfg = Settings {
+        retention_days: 8,
+        ..Settings::default()
+    };
+    for (at, kind) in [
+        (0, ""),
+        (1, "network"),
+        (2, "process"),
+        (5, "privacy"),
+        (10, ""),
+        (15, ""),
+        (61, ""),
+        (901, ""),
+    ] {
+        let events = (!kind.is_empty()).then(|| Event::new(at, kind, "opened", "test"));
+        store.save(&snapshot(at), events.as_slice(), &cfg).unwrap();
+    }
+    assert_eq!(
+        store.series(0, 901, 3).unwrap(),
+        vec![snapshot(15), snapshot(61), snapshot(901)]
+    );
+    assert_eq!(store.snapshot(4).unwrap(), Some(snapshot(0)));
+    assert_eq!(store.snapshot(5).unwrap(), Some(snapshot(5)));
+    store.save(&snapshot(DAY + 20), &[], &cfg).unwrap();
+    assert_eq!(
+        store.series(0, DAY, 5).unwrap(),
+        vec![snapshot(0), snapshot(61), snapshot(901)]
+    );
+    store.save(&snapshot(7 * DAY + 62), &[], &cfg).unwrap();
+    assert_eq!(
+        store.series(0, DAY, 5).unwrap(),
+        vec![snapshot(0), snapshot(901)]
+    );
+    store.save(&snapshot(8 * DAY + 2), &[], &cfg).unwrap();
+    assert_eq!(store.snapshot(900).unwrap(), None);
+    assert_eq!(store.events(0, 10, "", "", 10).unwrap().len(), 2);
+    store.clear("process").unwrap();
+    assert_eq!(store.events(0, 10, "", "", 10).unwrap().len(), 1);
+    store.clear("snapshots").unwrap();
+    assert_eq!(store.snapshot(i64::MAX).unwrap(), None);
+    assert_eq!(store.events(0, 10, "", "", 10).unwrap().len(), 1);
+    store.save(&snapshot(8 * DAY + 3), &[], &cfg).unwrap();
+    assert!(store.snapshot(i64::MAX).unwrap().is_some());
+    store.clear("all").unwrap();
+    assert_eq!(store.snapshot(i64::MAX).unwrap(), None);
+    assert!(store.events(0, 10, "", "", 10).unwrap().is_empty());
+}
+
+#[test]
+fn prune_oldest_to_budget() {
+    let dir = Temp::new();
+    let mut store = dir.writer();
+    let events: Vec<_> = (0..400)
+        .map(|at| Event::new(at, "network", "opened", "x".repeat(2048)))
+        .collect();
+    store
+        .save(&snapshot(400), &events, &Settings::default())
+        .unwrap();
+    let bytes = 512 * 1024;
+    store.db.transaction(|| store.prune(bytes)).unwrap();
+    store
+        .db
+        .exec("PRAGMA wal_checkpoint(TRUNCATE)", &[])
+        .unwrap();
+    assert!(fs::metadata(dir.path()).unwrap().len() <= bytes);
+    assert!(
+        store.db.number("PRAGMA page_count").unwrap().unwrap() as u64 * store.page_size <= bytes
+    );
+    let retained = store.events(0, 400, "", "", 500).unwrap();
+    assert!(retained.len() < events.len());
+    assert_eq!(retained.first(), events.last());
+    assert_eq!(store.snapshot(400).unwrap(), Some(snapshot(400)));
+}
+
+#[test]
+fn rollback_and_corruption_errors() {
+    let dir = Temp::new();
+    let mut store = dir.writer();
+    store
+        .db
+        .exec(
+            "CREATE TRIGGER reject BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'reject'); END",
+            &[],
+        )
+        .unwrap();
+    let event = Event::new(1, "process", "test", "test");
+    assert!(
+        store
+            .save(&snapshot(1), &[event], &Settings::default())
+            .is_err()
+    );
+    assert_eq!(store.snapshot(1).unwrap(), None);
+    store.save(&snapshot(1), &[], &Settings::default()).unwrap();
+    store
+        .db
+        .exec("UPDATE snapshots SET data=x'ffffffff'", &[])
+        .unwrap();
+    assert!(store.snapshot(1).is_err());
+}
+
+#[test]
+fn reject_symlinks_and_public_files() {
+    let dir = Temp::new();
+    let path = dir.path();
+    drop(dir.writer());
+    let link = dir.0.join("link");
+    symlink(&path, &link).unwrap();
+    assert!(Store::open(&link, true).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(Store::open(&path, true).is_err());
+}
