@@ -77,6 +77,7 @@ struct App {
     filter_column: Option<usize>,
     dialog: Option<Dialog>,
     timeline: Option<timeline::Timeline>,
+    saved: Option<std::path::PathBuf>, // where the history of earlier sessions lies
     prompt: Option<Prompt>,
     input: String,
     query: String,
@@ -113,6 +114,7 @@ impl App {
             filter_column: None,
             dialog: None,
             timeline: None,
+            saved: None,
             prompt: None,
             input: String::new(),
             query: String::new(),
@@ -141,6 +143,9 @@ impl App {
             if self.frames.len() > 90 {
                 self.frames.pop_front();
             }
+        }
+        if let Some(timeline) = &mut self.timeline {
+            timeline.hear(&latest.events);
         }
         if self.mode == Mode::Live {
             self.replace(latest);
@@ -263,7 +268,7 @@ impl App {
         std::iter::once(current).chain(prior)
     }
     fn jump_exact(&mut self, at: i64, db: Option<&Store>) -> Result<(), String> {
-        let expired = "Sample expired · reopen timeline";
+        let expired = "This sample is gone";
         let from_memory = self.frames.iter().rev().find(|s| s.at == at).cloned();
         let mut archive = Vec::new();
         let (snapshot, events) = if let Some(s) = from_memory {
@@ -277,7 +282,20 @@ impl App {
             (s, e)
         } else {
             let db = db.ok_or(expired)?;
-            archive = db.series(0, at, WINDOW)?;
+            // Neighbouring moments share most of their history, so only read what is new.
+            let mut known = std::mem::take(&mut self.archive);
+            let mut before = at;
+            while archive.len() < WINDOW
+                && let Some(t) = db.sample_time(0, before, true)?
+            {
+                let old = known.iter().position(|s| s.at == t);
+                match old {
+                    Some(i) => archive.push(known.swap_remove(i)),
+                    None => archive.extend(db.series(t, t, 1)?),
+                }
+                before = t - 1;
+            }
+            archive.reverse();
             let s = archive
                 .last()
                 .filter(|s| s.at == at)
@@ -297,29 +315,32 @@ impl App {
             persistent: self.update.persistent,
             cfg: self.update.cfg.clone(),
         };
-        let old = std::mem::replace(&mut self.update, next);
         if self.pending.is_none() {
-            self.pending = Some(old);
+            self.pending = Some(self.update.clone());
         }
-        self.index = 0;
-        self.ready = None;
-        self.dialog = None;
+        self.replace(next);
         let mut story: Vec<_> = self.history().collect();
         story.reverse();
         self.view.shown = Some(World::replay(&story, &self.update.events));
         self.view.settle_in();
+        self.reopen();
         Ok(())
     }
     fn back_live(&mut self) {
         if let Some(latest) = self.pending.take() {
-            self.update = latest;
+            self.replace(latest);
         }
         self.mode = Mode::Live;
         self.archive.clear();
-        self.index = 0;
-        self.ready = None;
         self.view.shown = None;
         self.view.settle_in();
+        self.reopen();
+    }
+    /// An open panel tells about its subject at the new moment.
+    fn reopen(&mut self) {
+        if self.dialog.take().is_some() && self.page != SETTINGS {
+            let _ = self.inspect(); // it may not have existed then
+        }
     }
     fn check_live(&self) -> Result<(), String> {
         if self.mode != Mode::Live
@@ -530,13 +551,6 @@ impl App {
         }
         self.message.clear();
         self.ready = None;
-        if self.timeline.is_some() {
-            if key == Char('q') {
-                return Ok(true);
-            }
-            self.timeline_key(key)?;
-            return Ok(false);
-        }
         if matches!(self.prompt, Some(Prompt::Column)) {
             if key == Esc {
                 self.prompt = None;
@@ -574,6 +588,9 @@ impl App {
                 self.filter_column = scope.map(|(col, _)| col).filter(|_| !self.input.is_empty());
                 self.set_query(self.input.clone());
             }
+            return Ok(false);
+        }
+        if self.prompt.is_none() && !self.help && self.timeline_key(key)? {
             return Ok(false);
         }
         if let Some(d) = &mut self.dialog {
@@ -832,7 +849,11 @@ pub fn run() -> Result<(), String> {
         match updates.try_recv() {
             Ok(Ok(update)) => match &mut app {
                 Some(state) => state.accept(update),
-                None => app = Some(App::new(update, tick)),
+                None => {
+                    let mut state = App::new(update, tick);
+                    state.saved = Some(config::db_path());
+                    app = Some(state);
+                }
             },
             Ok(Err(e)) => match &mut app {
                 Some(state) => state.error = e,
@@ -862,11 +883,16 @@ pub fn run() -> Result<(), String> {
             _ => (render::splash(w, h, tick), true),
         };
         terminal.draw(&scene, color).map_err(|e| e.to_string())?;
-        // Act on every waiting key before drawing, so holding one never lags behind.
+        // Act on every waiting key before drawing, so holding one never lags behind. Still draw
+        // now and then when the keys are slow ones.
         let spent = start.elapsed().as_secs_f64() - tick;
         let mut wait = Duration::from_millis(wait).saturating_sub(Duration::from_secs_f64(spent));
-        while let Some(key) = terminal.poll(wait).map_err(|e| e.to_string())? {
+        let mut busy = Duration::ZERO;
+        while busy < Duration::from_millis(40)
+            && let Some(key) = terminal.poll(wait).map_err(|e| e.to_string())?
+        {
             wait = Duration::ZERO;
+            let began = Instant::now();
             let Some(state) = &mut app else {
                 if matches!(key, Key::Ctrl('c') | Key::Char('q')) {
                     return Ok(());
@@ -879,6 +905,7 @@ pub fn run() -> Result<(), String> {
                 Err(e) => state.message = e,
                 _ => {}
             }
+            busy += began.elapsed();
         }
     }
 }

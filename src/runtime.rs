@@ -129,6 +129,7 @@ fn read_history() -> Result<Vec<Event>, String> {
     Ok(events)
 }
 
+#[derive(Clone)]
 pub(crate) struct Update {
     pub snapshot: Snapshot,
     pub events: Vec<Event>,

@@ -243,17 +243,6 @@ impl Canvas {
         }
     }
 
-    pub(crate) fn dim(&mut self) {
-        for cell in &mut self.cells {
-            let blank = cell.len == 0 || &self.text[cell.start..cell.start + cell.len] == " ";
-            cell.ink = if blank {
-                Ink::PLAIN
-            } else {
-                palette().faint.into()
-            };
-        }
-    }
-
     fn glyph(&self, cell: Cell) -> &str {
         &self.text[cell.start..cell.start + cell.len]
     }

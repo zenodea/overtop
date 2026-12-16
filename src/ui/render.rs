@@ -1,31 +1,9 @@
-//! The frame around every page: tabs, status, keys, and what covers a page for a moment.
+//! The frame around every page: tabs, status, keys, and the panels below the page.
 use super::{view::*, world::*, *};
 
 const SMALLEST: (usize, usize) = (80, 24);
 const SHORT: [&str; 8] = ["Over", "Proc", "Net", "Sys", "Priv", "Graph", "Hist", "Set"];
 
-pub(super) fn line(c: &mut Canvas, x: usize, y: usize, n: usize, text: &str, style: Style) {
-    if width(text) <= n {
-        c.put(x, y, text, style);
-    } else if n < 3 {
-        c.put(x, y, &clip(text, n), style);
-    } else {
-        c.put(x, y, &format!("{}…", clip(text, n - 1)), style);
-    }
-}
-pub(super) fn frame(c: &mut Canvas, x: usize, y: usize, w: usize, h: usize, title: &str) {
-    if w < 5 || h < 2 {
-        return;
-    }
-    let hr = "─".repeat(w - 2);
-    c.put(x, y, &format!("╭{hr}╮"), Accent);
-    c.put(x, y + h - 1, &format!("╰{hr}╯"), Accent);
-    for row in y + 1..y + h - 1 {
-        c.put(x, row, "│", Accent);
-        c.put(x + w - 1, row, "│", Accent);
-    }
-    line(c, x + 2, y, w - 4, &format!(" {title} "), Bold);
-}
 pub(super) fn spark(values: &[Option<f64>], n: usize, fixed: Option<f64>) -> String {
     const SCALE: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let v = &values[values.len().saturating_sub(n)..];
@@ -285,7 +263,7 @@ impl View {
             ("a", "all that happened"),
             ("space", "freeze, back to live"),
             ("t", "timeline"),
-            ("← →", "step in the past"),
+            ("h l b w", "step, jump on it"),
             (":", "jump to a time"),
         ];
         const ACT: [(&str, &str); 4] = [
@@ -333,26 +311,45 @@ impl App {
         } else {
             self.view.covered = self.help;
             let wide = self.view.main(w);
-            // The page makes room for the panel, so nothing is ever covered.
+            // The page makes room for the timeline and the panel, so nothing is ever covered.
+            let strip = self
+                .timeline
+                .as_ref()
+                .filter(|_| !self.help)
+                .map_or(0., |_| {
+                    let full = timeline::Timeline::tall(h);
+                    self.view.tween("strip", full as f64, 0.24, 0.)
+                });
+            let strip = strip.round() as usize;
             let dock = self.dialog.as_ref().filter(|_| !self.help).map_or(0., |d| {
-                let full = (d.tall(wide) + 1).min(((h - 4) * 9 / 20).max(9));
+                let full = (d.tall(wide) + 1).min(((h - strip - 4) * 9 / 20).max(9));
                 self.view.tween("dock", full as f64, 0.24, 0.)
             });
             let dock = dock.round() as usize;
-            c.h = h - dock;
+            c.h = h - strip - dock;
             self.page(&mut c);
-            (c.h, c.floor) = (h, h);
+            c.h = h - strip;
             if !self.help {
                 self.view.sidebar(&mut c);
             }
+            (c.h, c.floor) = (h, h);
             self.bars(&mut c);
+            if strip > 0 && wide < w {
+                c.put(wide + 1, h - 2, "─", palette().faint);
+            }
             if dock > 1
                 && let Some(dialog) = &mut self.dialog
             {
-                dialog.draw(&self.view, &mut c, h - 1 - dock, dock - 1);
+                dialog.draw(&self.view, &mut c, h - 1 - strip - dock, dock - 1);
             }
-            if let Some(timeline) = &mut self.timeline {
-                timeline.draw(&mut c, w, h);
+            self.wind(w);
+            if strip > 5
+                && let Some(timeline) = &self.timeline
+            {
+                let past = (self.mode != Mode::Live).then_some(self.update.snapshot.at);
+                let latest = self.pending.as_ref().unwrap_or(&self.update).snapshot.at;
+                let area = (h - 1 - strip, strip - 1);
+                timeline.draw(&self.view, &mut c, area, past, latest);
             }
         }
         self.view.tweens.borrow_mut().retain(|_, t| t.seen);
@@ -425,6 +422,25 @@ impl App {
             return;
         }
         let mut keys = vec![];
+        if self.timeline.is_some() {
+            keys.extend([
+                ("h l", "step"),
+                ("b w", "jump"),
+                ("+ -", "zoom"),
+                ("0", "oldest"),
+            ]);
+            if self.mode != Mode::Live {
+                keys.push(("space", "live"));
+            }
+            keys.extend([
+                ("j k", "move"),
+                ("esc", "close"),
+                ("?", "keys"),
+                ("q", "quit"),
+            ]);
+            self.view.keys_bar(c, &keys, p.muted);
+            return;
+        }
         if self.mode != Mode::Live {
             keys.extend([("← →", "step"), ("space", "back to live")]);
         }

@@ -193,8 +193,9 @@ impl World {
         let end = samples.last().map_or(0, |s| s.at);
         for s in samples {
             world.now = (s.at - end) as f64;
-            let past: Vec<_> = events.iter().filter(|e| e.at <= s.at).cloned().collect();
-            world.ingest((*s).clone(), &past);
+            // Newest first, so what had happened by then is the rest of the list.
+            let past = events.partition_point(|e| e.at > s.at);
+            world.ingest((*s).clone(), &events[past..]);
         }
         world.still = true;
         world

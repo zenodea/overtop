@@ -167,12 +167,6 @@ impl View {
         flip: bool,
         lift: bool,
     ) {
-        const UP: [[u32; 5]; 2] = [[0, 64, 68, 70, 71], [0, 128, 160, 176, 184]];
-        const DOWN: [[u32; 5]; 2] = [[0, 1, 3, 7, 71], [0, 8, 24, 56, 184]];
-        if w == 0 || h == 0 {
-            return;
-        }
-        let set = if flip { DOWN } else { UP };
         let dt = secs / (2 * w) as f64;
         let edge = self.now - self.lag(series);
         let at = |i: usize| {
@@ -193,6 +187,27 @@ impl View {
                 .filter_map(|o| value(series, t + o * dt))
                 .fold(0., f64::max)
         };
+        self.paint(b, (x, y, w, h), at, max, color, flip, lift);
+    }
+
+    /// The dots themselves: two readings per column, four levels per row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &self,
+        b: &mut Canvas,
+        (x, y, w, h): (usize, usize, usize, usize),
+        at: impl Fn(usize) -> f64,
+        max: f64,
+        color: &dyn Fn(f64) -> Color,
+        flip: bool,
+        lift: bool,
+    ) {
+        const UP: [[u32; 5]; 2] = [[0, 64, 68, 70, 71], [0, 128, 160, 176, 184]];
+        const DOWN: [[u32; 5]; 2] = [[0, 1, 3, 7, 71], [0, 8, 24, 56, 184]];
+        if w == 0 || h == 0 {
+            return;
+        }
+        let set = if flip { DOWN } else { UP };
         let dots = |v: f64| {
             let part = (v / max.max(f64::EPSILON)).clamp(0., 1.);
             let part = if lift { part * (2. - part) } else { part };

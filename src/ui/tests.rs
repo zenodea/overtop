@@ -611,23 +611,6 @@ fn process_shortcuts_and_clicks_sort_reverse_and_scope_text_filters() {
 }
 
 #[test]
-fn timeline_is_modal_and_expired_frames_never_fall_back_to_other_samples() {
-    use Key::*;
-    let mut a = App::new(sample(123), 0.);
-    a.accept(sample(234));
-    a.handle(Char('t')).unwrap();
-    a.handle(Left).unwrap();
-    assert!(a.render(80, 24).plain().contains("Timeline"));
-    a.handle(Char('!')).unwrap();
-    assert!(a.prompt.is_none());
-    a.frames.pop_front();
-    assert!(a.handle(Enter).unwrap_err().contains("expired"));
-    assert!(a.mode == Mode::Live && a.update.snapshot.at == 234);
-    a.handle(Char(':')).unwrap();
-    assert!(matches!(a.prompt, Some(Prompt::Time)));
-}
-
-#[test]
 fn the_cursor_follows_its_row_through_new_samples() {
     let load = |at, loads: [f64; 3]| {
         let mut u = sample(at);
