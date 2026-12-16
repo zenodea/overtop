@@ -581,3 +581,28 @@ fn the_cursor_follows_its_row_through_new_samples() {
     a.accept(next);
     assert_eq!(a.current().unwrap().cells[3], "Old");
 }
+
+#[test]
+fn open_inspectors_follow_their_process_and_device() {
+    let mut a = App::new(sample(100), 0.);
+    a.handle(Key::Char('i')).unwrap();
+    assert!(a.render(110, 34).plain().contains("68.2%"));
+    let mut next = sample(102);
+    next.snapshot.processes[0].cpu = Some(12.3);
+    a.accept(next);
+    let view = a.render(110, 34).plain();
+    assert!(view.contains("12.3%") && !view.contains("68.2%"));
+    let mut next = sample(104);
+    next.snapshot.processes[0].start = 103; // the number went to another process
+    a.accept(next);
+    let view = a.render(110, 34).plain();
+    assert!(view.contains("Exited") && view.contains("12.3%"));
+
+    a.change(3, 0);
+    a.handle(Key::Char('i')).unwrap();
+    assert!(a.render(110, 34).plain().contains("STREAMING"));
+    let mut next = sample(106);
+    next.snapshot.access.clear();
+    a.accept(next);
+    assert!(a.render(110, 34).plain().contains("No longer in use"));
+}

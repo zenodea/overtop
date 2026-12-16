@@ -142,7 +142,7 @@ impl App {
         }
         if self.mode == Mode::Live {
             self.replace(latest);
-            self.refresh_socket();
+            self.refresh_dialog();
         } else {
             self.pending = Some(latest);
         }

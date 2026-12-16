@@ -5,6 +5,13 @@ use render::{chart, frame, line};
 
 struct Fact(String, String, Style);
 
+/// What an open inspector follows from sample to sample. Never a sorted row number.
+enum Live {
+    Socket(Connection, Option<i64>),
+    Process(u32, i64),
+    Access(String, String, Option<u32>),
+}
+
 enum Block {
     Section(&'static str),
     Field(Fact),
@@ -20,8 +27,7 @@ pub(super) struct Dialog {
     tone: Style,
     time: String,
     blocks: Vec<Block>,
-    // A live connection is pinned to its endpoints and owner, never a sorted row number.
-    socket: Option<(Connection, Option<i64>)>,
+    live: Option<Live>,
     pub scroll: usize,
     pub max_scroll: usize,
     rail: (usize, usize, usize),
@@ -55,7 +61,7 @@ impl Dialog {
                 String::new()
             },
             blocks: vec![],
-            socket: None,
+            live: None,
             scroll: 0,
             max_scroll: 0,
             rail: (0, 0, 0),
@@ -103,29 +109,44 @@ fn owner_start(s: &Snapshot, c: &Connection) -> Option<i64> {
 }
 
 impl App {
-    pub(super) fn refresh_socket(&mut self) {
-        let Some(d) = &self.dialog else {
-            return;
-        };
-        let Some((key, owner)) = &d.socket else {
+    /// Bring the open inspector up to date, or say that its subject is gone.
+    pub(super) fn refresh_dialog(&mut self) {
+        let Some(Dialog {
+            live: Some(live),
+            scroll,
+            ..
+        }) = &self.dialog
+        else {
             return;
         };
         let s = &self.update.snapshot;
-        let Some(c) = s
-            .connections
-            .iter()
-            .find(|c| same_socket(key, c) && owner_start(s, c) == *owner)
-        else {
-            let d = self.dialog.as_mut().unwrap();
-            d.socket = None;
-            d.time = format!("Last seen {}", d.time.trim_start_matches("Sample "));
-            d.badge = "No longer observed".into();
-            d.tone = Warn;
-            return;
+        let (next, gone) = match live {
+            Live::Socket(key, owner) => {
+                let mut all = s.connections.iter();
+                let c = all.find(|c| same_socket(key, c) && owner_start(s, c) == *owner);
+                (c.map(|c| self.connection_dialog(c)), "No longer observed")
+            }
+            Live::Process(pid, start) => {
+                let p = s.process(*pid).filter(|p| p.start == *start);
+                (p.map(|p| self.process_dialog(p)), "Exited")
+            }
+            Live::Access(resource, app, pid) => {
+                let groups = access_groups(s, resource);
+                let same = |&i: &usize| (&s.access[i].app, s.access[i].pid) == (app, *pid);
+                let group = groups.iter().find(|g| g.first().is_some_and(same));
+                let dialog = group.map(|g| self.access_dialog(resource, g));
+                (dialog, "No longer in use")
+            }
         };
-        let mut next = self.connection_dialog(c);
-        next.scroll = d.scroll;
-        self.dialog = Some(next);
+        if let Some(mut next) = next {
+            next.scroll = *scroll;
+            self.dialog = Some(next);
+        } else if let Some(d) = &mut self.dialog {
+            d.live = None;
+            d.time = format!("Last seen {}", d.time.trim_start_matches("Sample "));
+            d.badge = gone.into();
+            d.tone = Warn;
+        }
     }
 
     pub(super) fn connection_dialog(&self, c: &Connection) -> Dialog {
@@ -224,7 +245,7 @@ impl App {
         };
         d.field("Device access", access, style);
         if self.mode == Mode::Live {
-            d.socket = Some((c.clone(), owner));
+            d.live = Some(Live::Socket(c.clone(), owner));
         }
         d
     }
@@ -346,6 +367,9 @@ impl App {
                 Err(e) => d.field("Unavailable", e, Warn),
             }
         }
+        if self.mode == Mode::Live {
+            d.live = Some(Live::Process(p.pid, p.start));
+        }
         d
     }
 
@@ -366,6 +390,9 @@ impl App {
             s.at,
         );
         if let Some(a) = access {
+            if self.mode == Mode::Live {
+                d.live = Some(Live::Access(a.resource.clone(), a.app.clone(), a.pid));
+            }
             d.pair(
                 fact("App", &a.app, Bold),
                 fact("PID", a.pid.map_or_else(dash, |v| v.to_string()), Normal),
