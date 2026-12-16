@@ -73,6 +73,7 @@ struct App {
     ready: Option<Table>,
     pending_key: Option<char>, // the first key of gg, gt, zz
     help: bool,
+    back: usize, // the page the settings were opened from
     filter_column: Option<usize>,
     dialog: Option<Dialog>,
     timeline: Option<timeline::Timeline>,
@@ -108,6 +109,7 @@ impl App {
             ready: None,
             pending_key: None,
             help: false,
+            back: 0,
             filter_column: None,
             dialog: None,
             timeline: None,
@@ -136,6 +138,7 @@ impl App {
             self.view
                 .live
                 .ingest(latest.snapshot.clone(), &latest.events);
+            self.view.mend();
             if self.frames.len() > 90 {
                 self.frames.pop_front();
             }
@@ -151,7 +154,7 @@ impl App {
     /// At the very top it stays there instead, to keep showing what comes first.
     fn replace(&mut self, latest: Update) {
         let old = self.ready.take();
-        let mark = (self.page >= LIVE && self.index > 0).then(|| {
+        let mark = (!self.live() && self.index > 0).then(|| {
             let table = old.unwrap_or_else(|| self.table());
             table.rows.get(self.index).map(|r| self.identity(r))
         });
@@ -178,12 +181,6 @@ impl App {
                 let c = &s.connections[*i];
                 format!("{} {} {} {:?}", c.protocol, c.local, c.remote, c.pid)
             }
-            Subject::Access(group) => {
-                let a = group.first().map(|&i| &s.access[i]);
-                let a = a.map(|a| (&a.resource, &a.app, a.pid, &a.source));
-                a.map_or_else(|| r.cells[0].clone(), |a| format!("{a:?}"))
-            }
-            Subject::Group(exe, _) => format!("{exe} {}", r.cells[0]),
             Subject::Cells => match r.pid {
                 Some(pid) => format!("{pid} {:?}", s.process(pid).map(|p| p.start)),
                 None => r.cells[0].clone(),
@@ -198,10 +195,28 @@ impl App {
             self.filter_column = None;
             self.set_query(String::new());
         }
+        if page == SETTINGS && self.page != SETTINGS {
+            self.back = self.page;
+        }
         (self.page, self.tab) = (page, tab);
-        self.view.page = page;
+        (self.view.page, self.view.tab) = (page, tab);
+        self.view.top[page].set(0);
         self.view.calm_down();
         self.dialog = None;
+    }
+    /// The first section of a page that moves on its own, with boxes or an unfolding list.
+    fn live(&self) -> bool {
+        self.page < HISTORY && self.tab == 0
+    }
+    /// To the next tab, or the one before. The settings sit past the end.
+    fn turn(&mut self, forward: bool) {
+        let page = match (self.page, forward) {
+            (SETTINGS | HISTORY, true) => 0,
+            (0 | SETTINGS, false) => HISTORY,
+            (page, true) => page + 1,
+            (page, false) => page - 1,
+        };
+        self.change(page, 0);
     }
     fn set_query(&mut self, text: String) {
         self.index = 0;
@@ -413,18 +428,14 @@ impl App {
         let s = &self.update.snapshot;
         let pick = self.view.pick[self.page].as_str();
         let dialog = match self.page {
-            0 => {
-                let mut mine: Vec<_> = self.view.members(pick).collect();
-                mine.sort_by(|a, b| b.cpu.unwrap_or(0.).total_cmp(&a.cpu.unwrap_or(0.)));
-                mine.first().map(|p| self.process_dialog(p))
+            OVERVIEW => {
+                let (app, pid) = view::member(pick);
+                let mut mine = self.view.members(app);
+                let p = mine.find(|p| pid.is_none_or(|pid| p.pid == pid));
+                p.map(|p| self.process_dialog(p))
             }
-            1 => self.view.socket(pick).map(|c| self.connection_dialog(c)),
-            3 => {
-                let mut groups = access_groups(s, pick);
-                groups.sort_by_key(|g| s.access[g[0]].status != "streaming");
-                let group = groups.into_iter().next();
-                Some(self.access_dialog(pick, &group.unwrap_or_default()))
-            }
+            NETWORK => self.view.socket(pick).map(|c| self.connection_dialog(c)),
+            PRIVACY => Some(self.access_dialog(pick)),
             _ => {
                 let mut t = Table::default();
                 t.sources(s);
@@ -437,15 +448,32 @@ impl App {
     }
     /// The one process an action would hit. Never a group.
     fn target(&self) -> Option<Process> {
-        if self.page == 0 {
-            let mut mine = self.view.members(&self.view.pick[0]);
-            return mine.next().filter(|_| mine.next().is_none()).cloned();
+        if self.live() {
+            let (app, pid) = view::member(&self.view.pick[OVERVIEW]);
+            let mut mine = self.view.members(app);
+            return match pid {
+                _ if self.page != OVERVIEW => None,
+                Some(pid) => mine.find(|p| p.pid == pid).cloned(),
+                None => mine.next().filter(|_| mine.next().is_none()).cloned(),
+            };
         }
         let pid = self.current()?.pid?;
         self.update.snapshot.process(pid).cloned()
     }
+    /// Enter and l: an app opens its details and its processes, a process all about itself.
+    fn enter(&mut self) -> Result<(), String> {
+        if self.page == OVERVIEW {
+            if view::member(&self.view.pick[OVERVIEW]).1.is_some() {
+                return self.inspect();
+            }
+            self.view.unfold(true);
+        }
+        self.view.open[self.page] = self.page != GRAPHS;
+        Ok(())
+    }
     fn inspect(&mut self) -> Result<(), String> {
-        if self.page < LIVE {
+        if self.live() {
+            self.view.open[self.page] = false;
             return self.inspect_live();
         }
         let table = self.table();
@@ -470,11 +498,12 @@ impl App {
         Ok(())
     }
     fn column_key(&self, key: Key) -> Option<usize> {
-        if self.page != PROCESSES || self.tab == 2 {
+        let kind = tabs(self.page)[self.tab];
+        if columns::keys(kind).is_empty() {
             return None;
         }
         match key {
-            Key::Char(k) => columns::shortcut(self.tab, k),
+            Key::Char(k) => columns::shortcut(kind, k),
             Key::Click(x, y) => {
                 if y != 3 {
                     return None;
@@ -484,7 +513,23 @@ impl App {
             _ => None,
         }
     }
+    /// What the cursor is on, so that an open panel can follow it.
+    fn under(&self) -> Option<String> {
+        if self.live() {
+            return self.view.pick.get(self.page).cloned();
+        }
+        self.current().map(|r| self.identity(&r))
+    }
     fn handle(&mut self, key: Key) -> Result<bool, String> {
+        let was = self.dialog.as_ref().and_then(|_| self.under());
+        let quit = self.act(key)?;
+        if self.dialog.is_some() && self.prompt.is_none() && self.under() != was && was.is_some() {
+            self.dialog = None;
+            let _ = self.inspect(); // some rows have nothing more to tell
+        }
+        Ok(quit)
+    }
+    fn act(&mut self, key: Key) -> Result<bool, String> {
         use Key::*;
         if key == Ctrl('c') {
             return Ok(true);
@@ -539,17 +584,20 @@ impl App {
         }
         if let Some(d) = &mut self.dialog {
             match key {
-                Esc | Enter | Char('i' | 'h') => self.dialog = None,
-                Char('q') => return Ok(true),
-                Down | Char('j') | ScrollDown => d.scroll = (d.scroll + 1).min(d.max_scroll),
-                Up | Char('k') | ScrollUp => d.scroll = d.scroll.saturating_sub(1),
-                Home | Char('g') => d.scroll = 0,
-                End | Char('G') => d.scroll = d.max_scroll,
-                PageDown | Ctrl('d') => d.scroll = (d.scroll + 10).min(d.max_scroll),
-                PageUp | Ctrl('u') => d.scroll = d.scroll.saturating_sub(10),
+                Esc | Enter | Char('i') => {
+                    self.dialog = None;
+                    return Ok(false);
+                }
+                Char('J') => {
+                    d.scroll = (d.scroll + 1).min(d.max_scroll);
+                    return Ok(false);
+                }
+                Char('K') => {
+                    d.scroll = d.scroll.saturating_sub(1);
+                    return Ok(false);
+                }
                 _ => {}
             }
-            return Ok(false);
         }
         if self.help {
             self.help = false;
@@ -558,12 +606,13 @@ impl App {
         if let (Some(first), Char(c)) = (self.pending_key.take(), key) {
             match (first, c) {
                 ('g', 'g') => self.step_rows(isize::MIN / 2),
-                ('g', 't') => self.change((self.page + 1) % 9, 0),
-                ('g', 'T') => self.change((self.page + 8) % 9, 0),
+                ('g', 't') => self.turn(true),
+                ('g', 'T') => self.turn(false),
                 ('z', _) => {
-                    let at = match self.page {
-                        LIVE.. => self.index,
-                        _ => self.view.place(),
+                    let at = if self.live() {
+                        self.view.place()
+                    } else {
+                        self.index
                     };
                     self.view.align(c, at);
                 }
@@ -582,9 +631,12 @@ impl App {
         match key {
             Char('q') => return Ok(true),
             Char('?') => self.help = true,
-            Char(ch @ '1'..='9') => self.change((ch as u8 - b'1') as usize, 0),
-            Char('L') | Tab => self.change((self.page + 1) % 9, 0),
-            Char('H') | BackTab => self.change((self.page + 8) % 9, 0),
+            Char(ch @ '1'..='6') => self.change((ch as u8 - b'1') as usize, 0),
+            Char('L') | Tab => self.turn(true),
+            Char('H') | BackTab => self.turn(false),
+            Char('s') => self.across(1, true),
+            Char(',') if self.page == SETTINGS => self.change(self.back, 0),
+            Char(',') => self.change(SETTINGS, 0),
             Char('c') => self.change(SETTINGS, 2),
             Char(' ') => {
                 if self.mode == Mode::Live {
@@ -594,11 +646,13 @@ impl App {
                     self.back_live();
                 }
             }
-            Char('/') if self.page != 2 => {
+            Char('/') if self.page != GRAPHS => {
                 self.ask(Prompt::Filter(None));
                 self.input = self.query.clone();
             }
-            Char('f') if self.page == PROCESSES && self.tab != 2 => self.ask(Prompt::Column),
+            Char('f') if !columns::keys(tabs(self.page)[self.tab]).is_empty() => {
+                self.ask(Prompt::Column);
+            }
             Char('t') => self.open_timeline()?,
             Char(':') => {
                 self.ask(Prompt::Time);
@@ -608,7 +662,9 @@ impl App {
             }
             Char('!') => {
                 self.check_live()?;
-                let p = self.target().ok_or("Pick a single process in Processes")?;
+                let p = self
+                    .target()
+                    .ok_or("Open the app with l and pick one process")?;
                 self.ask(Prompt::Action(p));
             }
             Char('d') if (self.page, self.tab) == (HISTORY, 1) => {
@@ -626,16 +682,19 @@ impl App {
             }
             Char(c @ ('g' | 'z')) => self.pending_key = Some(c),
             Char('i') => self.inspect()?,
-            Enter if self.page >= LIVE => self.inspect()?,
-            Enter => self.view.toggle(),
-            Esc if self.page < LIVE && self.view.open[self.page] => self.view.toggle(),
+            Enter if !self.live() => self.inspect()?,
+            Enter if self.view.open[self.page] && !self.on_process() => self.leave(),
+            Enter => self.enter()?,
+            Esc if self.live() && (self.view.open[self.page] || self.on_process()) => self.leave(),
+            Esc if self.page == SETTINGS && self.query.is_empty() => self.change(self.back, 0),
             Esc => {
                 self.filter_column = None;
                 self.set_query(String::new());
             }
             Left | Right if self.mode != Mode::Live => self.step(key == Right)?,
-            Left | Char('h') => self.across(-1),
-            Right | Char('l') => self.across(1),
+            Left | Char('h') => self.across(-1, false),
+            Right | Char('l') if self.live() && self.page < 2 => self.enter()?,
+            Right | Char('l') => self.across(1, false),
             Up | Char('k') | ScrollUp => self.down(-1),
             Down | Char('j') | ScrollDown => self.down(1),
             Ctrl('d') => self.step_rows(half),
@@ -645,21 +704,33 @@ impl App {
             Home => self.step_rows(isize::MIN / 2),
             Char('G') | End => self.step_rows(isize::MAX / 2),
             Click(x, y) => self.click(x, y),
-            Char(c) if self.page < LIVE && self.view.columns().contains(c) => self.view.order(c),
+            Char(c) if self.live() && self.view.columns().contains(c) => self.view.order(c),
             _ => {}
         }
         Ok(false)
     }
-    fn across(&mut self, by: isize) {
-        if self.page < LIVE {
-            self.view.go(by, 0);
-        } else {
+    fn on_process(&self) -> bool {
+        self.page == OVERVIEW && view::member(&self.view.pick[OVERVIEW]).1.is_some()
+    }
+    /// Close the details, and fold an app's processes away.
+    fn leave(&mut self) {
+        if self.page == OVERVIEW {
+            self.view.unfold(false);
+        }
+        self.view.open[self.page] = false;
+    }
+    fn across(&mut self, by: isize, section: bool) {
+        if section || !self.live() {
             let n = tabs(self.page).len() as isize;
             self.change(self.page, (self.tab as isize + by).rem_euclid(n) as usize);
+        } else if self.page < 2 {
+            self.leave();
+        } else {
+            self.view.go(by, 0);
         }
     }
     fn down(&mut self, by: isize) {
-        if self.page < LIVE {
+        if self.live() {
             self.view.go(0, by);
         } else {
             self.step_rows(by);
@@ -667,7 +738,7 @@ impl App {
     }
     /// Move the cursor by rows. The light follows through every row in between.
     fn step_rows(&mut self, by: isize) {
-        if self.page < LIVE {
+        if self.live() {
             return self.view.step(by);
         }
         let count = self
@@ -697,15 +768,15 @@ impl App {
             if let Some(page) = hit {
                 self.change(page, 0);
             }
-        } else if self.page < LIVE {
-            self.view.click(x, y);
         } else if y == 2 {
-            let hits = self.view.head_hits.borrow();
-            let hit = hits.iter().position(|h| within(&&(h.0, h.1)));
+            let hits = self.view.tab_hits.borrow();
+            let hit = hits.iter().position(|h| within(&h));
             drop(hits);
             if let Some(tab) = hit {
                 self.change(self.page, tab);
             }
+        } else if self.live() {
+            self.view.click(x, y);
         } else if (4..4 + self.view.room.get()).contains(&y) {
             let to = self.view.top[self.page].get() + y - 4;
             self.step_rows(to as isize - self.index as isize);
@@ -781,7 +852,7 @@ pub fn run() -> Result<(), String> {
                 // table at rest has nothing that flows.
                 wait = match state.page {
                     _ if state.view.moving.get() => 16,
-                    LIVE.. => 100,
+                    _ if !state.live() => 100,
                     _ => 33,
                 };
                 (scene, state.update.cfg.color)

@@ -521,6 +521,22 @@ impl World {
         let p = palette();
         let (host, port) = remote.rsplit_once(':').unwrap_or((remote, ""));
         let known = app != "unknown";
+        let owns = |c: &&Connection| {
+            let mut mine = self.family.get(app).into_iter().flatten();
+            c.remote == *remote
+                && match c.pid {
+                    Some(pid) if known => mine.any(|&i| self.snap.processes[i].pid == pid),
+                    _ => !known,
+                }
+        };
+        let sockets = self.snap.connections.iter().filter(owns);
+        let ports: Vec<_> = sockets.filter_map(|c| c.local.rsplit(':').next()).collect();
+        let last = c.local.rsplit(':').next().unwrap_or("-");
+        let from = if ports.is_empty() {
+            last.into()
+        } else {
+            ports.join(" ")
+        };
         let others = self
             .conns
             .iter()
@@ -555,8 +571,12 @@ impl World {
             fact("Received", format!("about {}", amount(c.moved[0])), p.rx),
             fact("Sent", format!("about {}", amount(c.moved[1])), p.tx),
             fact(
-                "From this port",
-                c.local.rsplit(':').next().unwrap_or("-"),
+                if c.sockets > 1 {
+                    "From these ports"
+                } else {
+                    "From this port"
+                },
+                from,
                 p.muted,
             ),
         ];
@@ -734,7 +754,7 @@ impl View {
         bottom: usize,
     ) {
         let p = palette();
-        let name = &self.pick[0];
+        let name = member(&self.pick[0]).0;
         b.floor = bottom;
         let Some(a) = self.apps.get(name) else {
             self.section(b, x, y, w, name, "not running");

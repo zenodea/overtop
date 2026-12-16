@@ -35,7 +35,6 @@ pub(super) fn numeric(label: &str) -> bool {
     matches!(
         label,
         "PID"
-            | "Count"
             | "CPU"
             | "Memory"
             | "GPU"
@@ -112,11 +111,10 @@ fn layout(t: &Table, w: usize) -> Vec<std::ops::Range<usize>> {
 }
 
 fn header_keys(t: &Table) -> &'static [char] {
-    match (t.sort, t.headings.as_slice()) {
+    match (t.sort, t.headings.get(2)) {
         (None, _) => &[],
-        (_, [_, "Count", ..]) => columns::keys(1),
-        (_, [_, _, "Read", ..]) => columns::keys(3),
-        _ => columns::keys(0),
+        (_, Some(&"Read")) => columns::keys("I/O"),
+        _ => columns::keys("Processes"),
     }
 }
 
@@ -132,36 +130,13 @@ impl App {
     /// cursor with its trail.
     pub(super) fn draw_table(&self, c: &mut Canvas, t: &Table) {
         let (w, h, p, v) = (c.w, c.h, palette(), &self.view);
-        let (count, room) = (t.rows.len(), h - 6);
+        let (count, room) = (t.rows.len(), h.saturating_sub(6));
         let sel = self.index.min(count.saturating_sub(1));
         let note = match count {
             0 => String::new(),
             _ => format!("{} of {count}", sel + 1),
         };
-        c.put(0, 2, "▎", p.accent);
-        let labels = tabs(self.page);
-        let words: usize = labels.iter().map(|l| width(l)).sum();
-        let space = (w - 3).saturating_sub(width(&note));
-        let gap = if words + 3 * labels.len() <= space {
-            3
-        } else {
-            2
-        };
-        let full = words + gap * labels.len() <= space;
-        let mut x = 2;
-        for (i, label) in labels.iter().enumerate() {
-            let on = i == self.tab;
-            let short = clip(label, if on || full { 20 } else { 4 });
-            let end = c.ink(x, 2, &short, if on { p.accent } else { p.muted }, on);
-            v.head_hits
-                .borrow_mut()
-                .push((x, end, (b'0' + i as u8) as char));
-            x = end + gap;
-        }
-        let end = w - if note.is_empty() { 0 } else { width(&note) + 1 };
-        let x = x + 1 - gap;
-        c.put(x, 2, &"─".repeat(end.saturating_sub(x)), p.faint);
-        c.right(w, 2, &note, p.muted);
+        v.sections(c, w, &note);
 
         let columns = layout(t, w);
         let keys = header_keys(t);
@@ -270,7 +245,7 @@ mod tests {
     #[test]
     fn compact_network_keeps_both_rates() {
         let mut app = app();
-        app.change(TABLES, 0);
+        app.change(NETWORK, 1);
         let plain = draw(&app, &app.table(), 80);
         assert!(plain.contains("Tx") && plain.contains("Rx"));
         assert_eq!(column_at(&app.table(), 80, 4), None);
@@ -279,20 +254,20 @@ mod tests {
     #[test]
     fn header_letters_and_clicks_target_the_same_sortable_columns() {
         let mut app = app();
-        for tab in 0..=3 {
-            app.change(PROCESSES, tab);
+        for tab in 1..=3 {
+            app.change(OVERVIEW, tab);
             let t = app.table();
             let plain = draw(&app, &t, 120);
             let header = plain.lines().nth(3).unwrap();
             for (i, label) in t.headings.iter().enumerate() {
                 let x = width(header.split_once(label).unwrap().0);
-                let expected = (tab != 2 && (tab != 1 || i < 7)).then_some(i);
+                let expected = (tab != 2).then_some(i);
                 assert_eq!(column_at(&t, 120, x), expected);
                 if let Some(i) = expected {
                     let key = header_keys(&t)[i];
                     assert!(label.contains(key));
                     assert!(!"HLGjkhlgztcqfid/?:!".contains(key));
-                    assert_eq!(columns::shortcut(tab, key), Some(i));
+                    assert_eq!(columns::shortcut(tabs(OVERVIEW)[tab], key), Some(i));
                 }
             }
             assert_eq!(column_at(&t, 120, 1), None);
@@ -301,39 +276,27 @@ mod tests {
     }
 
     #[test]
-    fn grouped_cpu_uses_unrounded_totals_and_keeps_missing_last() {
+    fn sorting_uses_exact_values_and_keeps_missing_last() {
         let mut app = app();
-        app.change(PROCESSES, 1);
-        for (pid, name, cpu) in [
-            (1, "A", Some(2.01)),
-            (2, "B", Some(1.01)),
-            (3, "B", Some(1.01)),
-            (4, "C", None),
-            (5, "D", Some(0.)),
-        ] {
+        app.change(OVERVIEW, 1);
+        for (pid, cpu) in [(1, Some(2.01)), (2, Some(2.02)), (3, None), (4, Some(0.))] {
             app.update.snapshot.processes.push(Process {
                 pid,
-                name: name.into(),
                 cpu,
                 ..Default::default()
             });
         }
         let mut t = app.table();
-        let names = |t: &Table| {
-            t.rows
-                .iter()
-                .map(|r| r.cells[0].as_str())
-                .collect::<String>()
-        };
-        assert_eq!(names(&t), "BADC");
-        columns::order(&mut t, 1, 2, true);
-        assert_eq!(names(&t), "DABC");
+        let pids = |t: &Table| t.rows.iter().filter_map(|r| r.pid).collect::<Vec<_>>();
+        assert_eq!(pids(&t), [2, 1, 4, 3]);
+        columns::order(&mut t, "Processes", 2, true);
+        assert_eq!(pids(&t), [4, 1, 2, 3]);
     }
 
     #[test]
     fn compact_process_table_aligns_numbers_and_keeps_state() {
         let mut app = app();
-        app.change(PROCESSES, 0);
+        app.change(OVERVIEW, 1);
         app.update.snapshot.processes.push(Process {
             pid: 1234567,
             cpu: Some(5.2),

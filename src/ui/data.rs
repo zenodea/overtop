@@ -1,37 +1,30 @@
 use super::*;
 use std::collections::BTreeMap;
 
-pub(super) const PAGES: [&str; 9] = [
-    "Overview",
-    "Network",
-    "Graphs",
-    "Privacy",
-    "System",
-    "Processes",
-    "Tables",
-    "History",
-    "Settings",
+pub(super) const PAGES: [&str; 7] = [
+    "Overview", "Network", "System", "Privacy", "Graphs", "History", "Settings",
 ];
-/// The first five pages are live views. The rest are tables, and these are their sections.
-pub(super) const LIVE: usize = 5;
-pub(super) const PROCESSES: usize = 5;
-pub(super) const TABLES: usize = 6;
-pub(super) const HISTORY: usize = 7;
-pub(super) const SETTINGS: usize = 8;
+pub(super) const OVERVIEW: usize = 0;
+pub(super) const NETWORK: usize = 1;
+pub(super) const SYSTEM: usize = 2;
+pub(super) const PRIVACY: usize = 3;
+pub(super) const GRAPHS: usize = 4;
+pub(super) const HISTORY: usize = 5;
+/// The settings have a page, but no tab of their own.
+pub(super) const SETTINGS: usize = 6;
+/// The sections of a page. The first one of every page before History is a live view.
 pub(super) fn tabs(page: usize) -> &'static [&'static str] {
     match page {
-        PROCESSES => &["Processes", "Apps", "Tree", "I/O"],
-        TABLES => &[
-            "Sockets",
+        OVERVIEW => &["Apps", "Processes", "Tree", "I/O"],
+        NETWORK => &[
+            "Connections",
             "Listeners",
             "Interfaces",
             "Packets",
             "Hosts",
-            "Devices",
-            "Hardware",
-            "Metrics",
             "Diagnostics",
         ],
+        SYSTEM => &["Cores", "Hardware", "Metrics"],
         HISTORY => &[
             "All",
             "Findings",
@@ -175,9 +168,7 @@ pub(super) fn last_access<'a>(events: &'a [Event], resource: &str) -> Option<&'a
 // Indices refer to the same sample used to build the table. Only format the opened inspector.
 pub(super) enum Subject {
     Cells,
-    Group(String, Vec<u32>),
     Event(usize),
-    Access(Vec<usize>),
     Connection(usize),
 }
 
@@ -261,12 +252,6 @@ impl Table {
         self.empty = "Nothing happened yet";
     }
 }
-fn add_opt<T: std::ops::Add<Output = T> + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
-    match (a, b) {
-        (Some(l), Some(r)) => Some(l + r),
-        _ => a.or(b),
-    }
-}
 pub(super) fn access_for(s: &Snapshot, pid: u32) -> String {
     let mut resources = BTreeMap::new();
     for a in s.access.iter().filter(|a| a.pid == Some(pid)) {
@@ -285,13 +270,9 @@ pub(super) fn counted(name: &str, count: usize) -> String {
         name.into()
     }
 }
-fn process_table(t: &mut Table, s: &Snapshot, tab: usize, col: usize, reverse: bool) {
-    let io = tab == 3;
-    let groups = tab == 1;
-    t.columns(&[
-        (if groups { "App" } else { "Process" }, 22),
-        (if groups { "Count" } else { "PID" }, 8),
-    ]);
+fn process_table(t: &mut Table, s: &Snapshot, kind: &str, col: usize, reverse: bool) {
+    let io = kind == "I/O";
+    t.columns(&[("Process", 22), ("PID", 8)]);
     if io {
         t.columns(&[
             ("Read", 11),
@@ -313,28 +294,7 @@ fn process_table(t: &mut Table, s: &Snapshot, tab: usize, col: usize, reverse: b
         ]);
     }
     let mut rows: Vec<(&Process, String)> = Vec::new();
-    let mut grouped = BTreeMap::<&str, (Process, Vec<u32>)>::new();
-    if groups {
-        for p in &s.processes {
-            let key = if p.exe.is_empty() { &p.name } else { &p.exe };
-            let (a, ids) = grouped.entry(key).or_insert_with(|| {
-                (
-                    Process {
-                        name: p.name.clone(),
-                        exe: p.exe.clone(),
-                        ..Default::default()
-                    },
-                    Vec::new(),
-                )
-            });
-            a.ram = a.ram.saturating_add(p.ram);
-            a.cpu = add_opt(a.cpu, p.cpu);
-            a.gpu = add_opt(a.gpu, p.gpu);
-            a.tx_bps = add_opt(a.tx_bps, p.tx_bps);
-            ids.push(p.pid);
-        }
-        rows.extend(grouped.values().map(|(p, _)| (p, String::new())));
-    } else if tab == 2 {
+    if kind == "Tree" {
         let mut children = BTreeMap::<u32, Vec<&Process>>::new();
         let mut visited = std::collections::HashSet::new();
         for p in &s.processes {
@@ -373,26 +333,9 @@ fn process_table(t: &mut Table, s: &Snapshot, tab: usize, col: usize, reverse: b
         rows.extend(s.processes.iter().map(|p| (p, String::new())));
     }
     for (p, prefix) in rows {
-        let ids = if groups {
-            let key = if p.exe.is_empty() { &p.name } else { &p.exe };
-            Some(&grouped[key.as_str()].1)
-        } else {
-            None
-        };
-        let access = match ids {
-            Some(list) => list
-                .iter()
-                .map(|&id| access_for(s, id))
-                .filter(|a| !a.is_empty())
-                .collect::<Vec<_>>()
-                .join(" "),
-            None => access_for(s, p.pid),
-        };
+        let access = access_for(s, p.pid);
         let style = if access.is_empty() { Normal } else { Accent };
-        let mut cells = vec![
-            format!("{prefix}{}", p.name),
-            ids.map_or_else(|| p.pid.to_string(), |ids| ids.len().to_string()),
-        ];
+        let mut cells = vec![format!("{prefix}{}", p.name), p.pid.to_string()];
         if io {
             cells.extend([
                 rate(p.read_bps),
@@ -414,16 +357,12 @@ fn process_table(t: &mut Table, s: &Snapshot, tab: usize, col: usize, reverse: b
             ]);
         }
         let r = t.add(cells, style);
-        r.sort_value = columns::number(p, ids.map(Vec::len), tab, col);
-        if let Some(ids) = ids {
-            r.subject = Subject::Group(p.exe.clone(), ids.clone());
-        } else {
-            r.pid = Some(p.pid);
-        }
+        r.sort_value = columns::number(p, kind, col);
+        r.pid = Some(p.pid);
     }
-    if tab != 2 {
-        t.sort = Some((col, columns::descending(tab, col) ^ reverse));
-        columns::order(t, tab, col, reverse);
+    if kind != "Tree" {
+        t.sort = Some((col, columns::descending(kind, col) ^ reverse));
+        columns::order(t, kind, col, reverse);
     }
 }
 // Merge overlapping windows rather than adding concurrent readers' durations twice.
@@ -492,68 +431,22 @@ pub(super) fn access_groups(s: &Snapshot, name: &str) -> Vec<Vec<usize>> {
     }
     groups
 }
-fn privacy(t: &mut Table, s: &Snapshot, events: &[Event]) {
-    t.columns(&[
-        ("Resource", 16),
-        ("Observed", 14),
-        ("App", 17),
-        ("PID", 8),
-        ("Permission", 14),
-        ("Duration", 12),
-        ("Source", 14),
-    ]);
-    for name in world::SENSES {
-        let groups = access_groups(s, name);
-        let idle = groups.is_empty();
-        for group in groups {
-            let a = &s.access[group[0]];
-            let same_time = group.iter().all(|&i| s.access[i].since == a.since);
-            let r = t.add(
-                vec![
-                    counted(name, group.len()),
-                    a.status.clone(),
-                    a.app.clone(),
-                    a.pid.map(|v| v.to_string()).unwrap_or_else(dash),
-                    a.permission.clone(),
-                    if same_time {
-                        age(s.at - a.since)
-                    } else {
-                        "varies".into()
-                    },
-                    a.source.clone(),
-                ],
-                color(&a.status),
-            );
-            r.subject = Subject::Access(group);
-        }
-        if idle {
-            let (state, style) = evidence(s, name);
-            let last = last_access(events, name).map_or_else(
-                || "No history in this window".into(),
-                |e| format!("{} · {} ago · {}", e.app, age(s.at - e.at), e.action),
-            );
-            let r = t.add(vec![name.into(), state, last], style);
-            r.subject = Subject::Access(vec![]);
-        }
-    }
-}
 fn network(t: &mut Table, s: &Snapshot, kind: &str) {
     match kind {
-        "Sockets" | "Listeners" => {
+        "Listeners" => {
             t.columns(&[
                 ("App", 16),
                 ("PID", 8),
                 ("Type", 6),
-                ("Remote", 24),
+                ("Address", 24),
                 ("State", 14),
                 ("Tx", 10),
                 ("Rx", 10),
-                ("Local", 22),
+                ("Peer", 22),
                 ("Age", 10),
             ]);
             for (index, c) in s.connections.iter().enumerate() {
-                let listener = matches!(c.state.as_str(), "LISTEN" | "UNCONN");
-                if (kind == "Listeners") != listener {
+                if !matches!(c.state.as_str(), "LISTEN" | "UNCONN") {
                     continue;
                 }
                 let r = t.add(
@@ -561,28 +454,16 @@ fn network(t: &mut Table, s: &Snapshot, kind: &str) {
                         c.app.clone(),
                         c.pid.map(|pid| pid.to_string()).unwrap_or_else(dash),
                         c.protocol.clone(),
-                        if listener {
-                            c.local.clone()
-                        } else {
-                            c.remote.clone()
-                        },
+                        c.local.clone(),
                         c.state.clone(),
                         rate(c.tx_bps),
                         rate(c.rx_bps),
-                        if listener {
-                            c.remote.clone()
-                        } else {
-                            c.local.clone()
-                        },
+                        c.remote.clone(),
                         age(s.at - c.since),
                     ],
-                    if listener { Blue } else { Accent },
+                    Blue,
                 );
                 r.subject = Subject::Connection(index);
-            }
-            if kind == "Listeners" {
-                t.headings[3] = "Address";
-                t.headings[7] = "Peer";
             }
         }
         "Interfaces" | "Packets" => {
@@ -721,18 +602,18 @@ impl App {
         let s = &self.update.snapshot;
         let e = &self.update.events;
         let tab = self.tab;
+        let kind = tabs(self.page)[tab];
         match (self.page, tab) {
-            (PROCESSES, _) => process_table(&mut t, s, tab, self.sort, self.reverse),
-            (TABLES, 0..=4 | 8) => network(&mut t, s, tabs(TABLES)[tab]),
-            (TABLES, 5) => privacy(&mut t, s, e),
-            (TABLES, 6) => hardware(&mut t, &s.hardware),
-            (TABLES, _) => t.metric_rows(&s.system),
+            (_, 0) if self.page < HISTORY => (), // a live view draws itself
+            (OVERVIEW, _) => process_table(&mut t, s, kind, self.sort, self.reverse),
+            (NETWORK, _) => network(&mut t, s, kind),
+            (SYSTEM, 1) => hardware(&mut t, &s.hardware),
+            (SYSTEM, _) => t.metric_rows(&s.system),
             (HISTORY, 0) => t.events(e, "", &[]),
             (HISTORY, 1) => t.events(e, "detection", &self.dismissed),
-            (HISTORY, _) => t.events(e, &tabs(HISTORY)[tab].to_lowercase(), &[]),
+            (HISTORY, _) => t.events(e, &kind.to_lowercase(), &[]),
             (SETTINGS, 2) => t.sources(s),
-            (SETTINGS, _) => self.settings_rows(&mut t),
-            _ => (),
+            _ => self.settings_rows(&mut t),
         }
         if !self.query.is_empty() {
             let query = self.query.to_lowercase();

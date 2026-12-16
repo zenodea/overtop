@@ -2,24 +2,22 @@
 use super::*;
 use std::cmp::Ordering;
 
-pub(super) fn keys(tab: usize) -> &'static [char] {
-    match tab {
+pub(super) fn keys(kind: &str) -> &'static [char] {
+    match kind {
         // Process, pId, Cpu, Memory, gpU, Tx, Devices, usEr, State
-        0 => &['P', 'I', 'C', 'M', 'U', 'T', 'D', 'e', 'S'],
-        // App, cOunt. Groups have no individual user or state.
-        1 => &['A', 'o', 'C', 'M', 'U', 'T', 'D'],
+        "Processes" => &['P', 'I', 'C', 'M', 'U', 'T', 'D', 'e', 'S'],
         // Process, pId, Read, Write, rX, Tx, thrEads, Nice
-        3 => &['P', 'I', 'R', 'W', 'x', 'T', 'e', 'N'],
+        "I/O" => &['P', 'I', 'R', 'W', 'x', 'T', 'e', 'N'],
         _ => &[], // Tree preserves parent/child order.
     }
 }
 
-pub(super) fn shortcut(tab: usize, key: char) -> Option<usize> {
-    keys(tab).iter().position(|&k| k == key)
+pub(super) fn shortcut(kind: &str, key: char) -> Option<usize> {
+    keys(kind).iter().position(|&k| k == key)
 }
 
-pub(super) fn descending(tab: usize, col: usize) -> bool {
-    matches!((tab, col), (0, 2..=5) | (1, 1..=5) | (3, 2..=6))
+pub(super) fn descending(kind: &str, col: usize) -> bool {
+    matches!((kind, col), ("Processes", 2..=5) | ("I/O", 2..=6))
 }
 
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -30,20 +28,19 @@ pub(super) enum Number {
 }
 
 // Capture only the selected measurement while the aggregate is still available.
-pub(super) fn number(p: &Process, count: Option<usize>, tab: usize, col: usize) -> Option<Number> {
+pub(super) fn number(p: &Process, kind: &str, col: usize) -> Option<Number> {
     use Number::*;
-    Some(match (tab, col) {
-        (1, 1) => Integer(count? as u64),
-        (0 | 3, 1) => Integer(p.pid.into()),
-        (0 | 1, 2) => Percent(p.cpu.filter(|v| v.is_finite())?),
-        (0 | 1, 3) => Integer(p.ram),
-        (0 | 1, 4) => Percent(p.gpu.filter(|v| v.is_finite())?),
-        (0 | 1 | 3, 5) => Integer(p.tx_bps?),
-        (3, 2) => Integer(p.read_bps?),
-        (3, 3) => Integer(p.write_bps?),
-        (3, 4) => Integer(p.rx_bps?),
-        (3, 6) => Integer(p.threads.into()),
-        (3, 7) => Priority(p.nice),
+    Some(match (kind, col) {
+        (_, 1) => Integer(p.pid.into()),
+        (_, 5) => Integer(p.tx_bps?),
+        ("Processes", 2) => Percent(p.cpu.filter(|v| v.is_finite())?),
+        ("Processes", 3) => Integer(p.ram),
+        ("Processes", 4) => Percent(p.gpu.filter(|v| v.is_finite())?),
+        ("I/O", 2) => Integer(p.read_bps?),
+        ("I/O", 3) => Integer(p.write_bps?),
+        ("I/O", 4) => Integer(p.rx_bps?),
+        ("I/O", 6) => Integer(p.threads.into()),
+        ("I/O", 7) => Priority(p.nice),
         _ => return None,
     })
 }
@@ -66,11 +63,11 @@ fn text(row: &Row, col: usize) -> Option<&str> {
     }
 }
 
-pub(super) fn order(t: &mut Table, tab: usize, col: usize, reverse: bool) {
-    if col >= keys(tab).len() {
+pub(super) fn order(t: &mut Table, kind: &str, col: usize, reverse: bool) {
+    if col >= keys(kind).len() {
         return;
     }
-    let desc = descending(tab, col) ^ reverse;
+    let desc = descending(kind, col) ^ reverse;
     let numeric = table::numeric(t.headings[col]);
     t.rows.sort_by(|a, b| {
         let cmp = if numeric {
@@ -87,7 +84,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn io_and_group_keys_keep_signed_and_integer_precision() {
+    fn io_keys_keep_signed_and_integer_precision() {
         let a = Process {
             nice: -10,
             read_bps: Some(u64::MAX - 1),
@@ -99,8 +96,7 @@ mod tests {
             ..Default::default()
         };
         for col in [2, 7] {
-            assert!(number(&a, None, 3, col) < number(&b, None, 3, col));
+            assert!(number(&a, "I/O", col) < number(&b, "I/O", col));
         }
-        assert!(number(&a, Some(2), 1, 1) < number(&b, Some(10), 1, 1));
     }
 }

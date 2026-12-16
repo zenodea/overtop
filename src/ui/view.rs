@@ -2,7 +2,7 @@
 use super::{motion::*, world::*, *};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Deref,
 };
 
@@ -13,14 +13,18 @@ pub(super) struct View {
     /// A frozen or past moment, shown instead of the live one.
     pub shown: Option<World>,
     pub page: usize,
+    pub tab: usize,
+    pub dock: usize, // rows taken by the panel at the bottom
     pub pick: [String; 5],
-    pub side: [String; 2], // what the two halves of System explain
-    pub open: [bool; 5],   // the details panel of each page
+    pub side: [String; 2],         // what the two halves of System explain
+    pub open: [bool; 5],           // the details panel of each page
+    pub unfolded: HashSet<String>, // apps that show their processes
     pub query: String,
     pub comet: Comet,
     pub tweens: RefCell<HashMap<String, Tween>>,
     pub moving: Cell<bool>,
     pub page_hits: RefCell<Vec<(usize, usize)>>,
+    pub tab_hits: RefCell<Vec<(usize, usize)>>,
     pub row_hits: RefCell<Vec<(usize, usize, usize, String)>>, // x, width, y, what
     pub head_hits: RefCell<Vec<(usize, usize, char)>>,
     pub room: Cell<usize>,        // rows on screen
@@ -95,6 +99,21 @@ pub(super) fn span(secs: f64) -> String {
     }
 }
 
+/// One row of the app table: an app, or below it one of its processes.
+pub(super) struct Line<'a> {
+    pub key: String,
+    pub name: &'a String,
+    pub app: &'a Program,
+    pub process: Option<&'a Process>,
+}
+/// The app a row belongs to, and the process if the row is one.
+pub(super) fn member(key: &str) -> (&str, Option<u32>) {
+    match key.split_once('\u{1f}') {
+        Some((app, pid)) => (app, pid.parse().ok()),
+        None => (key, None),
+    }
+}
+
 impl View {
     pub fn new() -> Self {
         Self {
@@ -102,14 +121,18 @@ impl View {
             live: World::default(),
             shown: None,
             page: 0,
-            pick: ["", "", "", "Microphone", "heat:CPU"].map(String::from),
+            tab: 0,
+            dock: 0,
+            pick: ["", "", "heat:CPU", "Microphone", ""].map(String::from),
             side: ["heat:CPU", "Hardware"].map(String::from),
             open: [false; 5],
+            unfolded: HashSet::new(),
             query: String::new(),
             comet: Comet::default(),
             tweens: RefCell::default(),
             moving: Cell::new(false),
             page_hits: RefCell::default(),
+            tab_hits: RefCell::default(),
             row_hits: RefCell::default(),
             head_hits: RefCell::default(),
             room: Cell::new(10),
@@ -132,13 +155,13 @@ impl View {
         if !self.parts.contains_key(part) {
             let first = self.parts.keys().next();
             let heat = first.map_or(String::new(), |n| format!("heat:{n}"));
-            if self.pick[4] == self.side[0] {
+            if self.pick[SYSTEM] == self.side[0] {
                 let name = if heat.is_empty() {
                     &self.side[1]
                 } else {
                     &heat
                 };
-                self.pick[4] = name.clone();
+                self.pick[SYSTEM] = name.clone();
             }
             self.side[0] = heat;
         }
@@ -174,6 +197,24 @@ impl View {
             v.sort_by_key(|r| self.kept.get(r.0).copied().unwrap_or(usize::MAX));
         }
         v
+    }
+
+    pub fn lines(&self) -> Vec<Line<'_>> {
+        let mut all = vec![];
+        for (name, app) in self.app_rows() {
+            let line = |key, process| Line {
+                key,
+                name,
+                app,
+                process,
+            };
+            all.push(line(name.clone(), None));
+            if self.unfolded.contains(name) {
+                let mine = self.members(name);
+                all.extend(mine.map(|p| line(format!("{name}\u{1f}{}", p.pid), Some(p))));
+            }
+        }
+        all
     }
 
     pub fn conn_rows(&self) -> Vec<(String, &Conn, &String, &String)> {
@@ -213,7 +254,7 @@ impl View {
     }
     fn rows_of(&self, page: usize) -> Vec<String> {
         match page {
-            0 => self.app_rows().into_iter().map(|r| r.0.clone()).collect(),
+            0 => self.lines().into_iter().map(|l| l.key).collect(),
             _ => self.conn_rows().into_iter().map(|r| r.0).collect(),
         }
     }
@@ -233,7 +274,7 @@ impl View {
 
     pub fn select(&mut self, name: String) {
         if self.pick[self.page] != name {
-            if self.page == 4 {
+            if self.page == SYSTEM {
                 self.side[usize::from(!name.starts_with("heat:"))] = name.clone();
             }
             let old = std::mem::replace(&mut self.pick[self.page], name);
@@ -355,6 +396,29 @@ impl View {
         b.right(x + n, y, note, p.muted);
     }
 
+    /// The names of a page's sections instead of one title, with the current one lit.
+    pub fn sections(&self, b: &mut Canvas, w: usize, note: &str) {
+        let p = palette();
+        b.put(0, 2, "▎", p.accent);
+        let labels = tabs(self.page);
+        let words: usize = labels.iter().map(|l| width(l)).sum();
+        let space = (w - 3).saturating_sub(width(note));
+        let fits = |gap: usize| words + gap * labels.len() <= space;
+        let gap = if fits(3) { 3 } else { 2 };
+        let mut x = 2;
+        for (i, label) in labels.iter().enumerate() {
+            let on = i == self.tab;
+            let label = clip(label, if on || fits(gap) { 20 } else { 4 });
+            let end = b.ink(x, 2, &label, if on { p.accent } else { p.muted }, on);
+            self.tab_hits.borrow_mut().push((x, end));
+            x = end + gap;
+        }
+        let end = w - if note.is_empty() { 0 } else { width(note) + 1 };
+        let x = x + 1 - gap;
+        b.put(x, 2, &"─".repeat(end.saturating_sub(x)), p.faint);
+        b.right(w, 2, note, p.muted);
+    }
+
     /// A column heading. Its lit letter is the key that sorts by it, and it can be clicked.
     pub fn head(&self, b: &mut Canvas, x: usize, label: &str, key: char, arrow: usize) {
         let p = palette();
@@ -420,9 +484,26 @@ impl View {
     }
 
     /// The processes that make up one app.
-    pub fn members<'a>(&'a self, app: &'a str) -> impl Iterator<Item = &'a Process> {
-        let all = self.snap.processes.iter();
-        all.filter(move |p| label(&self.snap, p).as_deref() == Some(app))
+    pub fn members(&self, app: &str) -> impl Iterator<Item = &Process> {
+        let mine = self.family.get(app).into_iter().flatten();
+        mine.filter_map(|&i| self.snap.processes.get(i))
+    }
+    /// Show or hide the processes of the app under the cursor. Hiding lands on the app.
+    pub fn unfold(&mut self, on: bool) -> bool {
+        let app = member(&self.pick[OVERVIEW]).0.to_string();
+        if on {
+            return self.members(&app).nth(1).is_some() && self.unfolded.insert(app);
+        }
+        let had = self.unfolded.remove(&app);
+        self.select(app);
+        had
+    }
+    /// A process that ended leaves the cursor on its app.
+    pub fn mend(&mut self) {
+        let (app, pid) = member(&self.pick[OVERVIEW]);
+        if pid.is_some_and(|pid| !self.members(app).any(|p| p.pid == pid)) {
+            self.pick[OVERVIEW] = app.into();
+        }
     }
     /// The first socket of a connection row.
     pub fn socket(&self, key: &str) -> Option<&Connection> {
@@ -430,9 +511,6 @@ impl View {
         let (local, remote) = (found.1.local.clone(), found.3.clone());
         let mut all = self.snap.connections.iter();
         all.find(|c| c.local == local && c.remote == remote)
-    }
-    pub fn toggle(&mut self) {
-        self.open[self.page] = self.page != 2 && !self.open[self.page];
     }
     /// Let rows take their true order again.
     pub fn calm_down(&mut self) {

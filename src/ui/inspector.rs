@@ -1,7 +1,7 @@
 //! Inspectors describe the data, not terminal coordinates. The same fields stack on small screens.
 mod layout;
 use super::*;
-use render::{chart, frame, line};
+use render::chart;
 
 struct Fact(String, String, Style);
 
@@ -9,7 +9,7 @@ struct Fact(String, String, Style);
 enum Live {
     Socket(Connection, Option<i64>),
     Process(u32, i64),
-    Access(String, String, Option<u32>),
+    Access(String),
 }
 
 enum Block {
@@ -30,7 +30,6 @@ pub(super) struct Dialog {
     live: Option<Live>,
     pub scroll: usize,
     pub max_scroll: usize,
-    rail: (usize, usize, usize),
 }
 
 fn fact(label: impl Into<String>, value: impl ToString, style: Style) -> Fact {
@@ -64,7 +63,6 @@ impl Dialog {
             live: None,
             scroll: 0,
             max_scroll: 0,
-            rail: (0, 0, 0),
         }
     }
     fn section(&mut self, label: &'static str) {
@@ -130,13 +128,7 @@ impl App {
                 let p = s.process(*pid).filter(|p| p.start == *start);
                 (p.map(|p| self.process_dialog(p)), "Exited")
             }
-            Live::Access(resource, app, pid) => {
-                let groups = access_groups(s, resource);
-                let same = |&i: &usize| (&s.access[i].app, s.access[i].pid) == (app, *pid);
-                let group = groups.iter().find(|g| g.first().is_some_and(same));
-                let dialog = group.map(|g| self.access_dialog(resource, g));
-                (dialog, "No longer in use")
-            }
+            Live::Access(resource) => (Some(self.access_dialog(resource)), ""),
         };
         if let Some(mut next) = next {
             next.scroll = *scroll;
@@ -333,12 +325,19 @@ impl App {
         if sockets.peek().is_some() {
             d.section("Connections");
         }
-        for c in sockets.take(30) {
-            d.field(
-                &c.protocol,
-                format!("{} ↔ {} · {}", c.local, c.remote, c.state),
-                socket_color(&c.state),
-            );
+        let mut same: Vec<(String, &Connection, usize)> = vec![];
+        for c in sockets {
+            let text = format!("{} ↔ {} · {}", c.local, c.remote, c.state);
+            match same
+                .iter_mut()
+                .find(|(t, d, _)| *t == text && d.protocol == c.protocol)
+            {
+                Some(found) => found.2 += 1,
+                None => same.push((text, c, 1)),
+            }
+        }
+        for (text, c, n) in same.into_iter().take(30) {
+            d.field(&c.protocol, counted(&text, n), socket_color(&c.state));
         }
         let mut events = self
             .update
@@ -373,26 +372,26 @@ impl App {
         d
     }
 
-    pub(super) fn access_dialog(&self, title: &str, indices: &[usize]) -> Dialog {
+    pub(super) fn access_dialog(&self, resource: &str) -> Dialog {
         let s = &self.update.snapshot;
         let events = &self.update.events;
-        let access = indices.first().map(|&i| &s.access[i]);
-        let resource = access.map_or(title, |a| a.resource.as_str());
-        let (status, tone) = access.map_or_else(
+        let mut groups = access_groups(s, resource);
+        groups.sort_by_key(|g| s.access[g[0]].status != "streaming");
+        let (status, tone) = groups.first().map_or_else(
             || evidence(s, resource),
-            |a| (a.status.clone(), color(&a.status)),
+            |g| {
+                let status = &s.access[g[0]].status;
+                (status.clone(), color(status))
+            },
         );
-        let mut d = Dialog::new(
-            "Privacy",
-            title,
-            format!("● {}", status.to_uppercase()),
-            tone,
-            s.at,
-        );
-        if let Some(a) = access {
-            if self.mode == Mode::Live {
-                d.live = Some(Live::Access(a.resource.clone(), a.app.clone(), a.pid));
-            }
+        let badge = format!("● {}", status.to_uppercase());
+        let mut d = Dialog::new("Privacy", resource, badge, tone, s.at);
+        if self.mode == Mode::Live {
+            d.live = Some(Live::Access(resource.into()));
+        }
+        for group in &groups {
+            let a = &s.access[group[0]];
+            d.section("In use");
             d.pair(
                 fact("App", &a.app, Bold),
                 fact("PID", a.pid.map_or_else(dash, |v| v.to_string()), Normal),
@@ -404,13 +403,6 @@ impl App {
                 fact("Source", &a.source, Blue),
                 fact("Permission", &a.permission, Normal),
             );
-            if indices.len() == 1 {
-                d.field("Device", &a.device, Normal);
-                d.pair(
-                    fact("Observed since", timestamp(a.since), Normal),
-                    fact("Duration", age(s.at - a.since), Bold),
-                );
-            }
             if let Some(p) = a.pid.and_then(|pid| s.process(pid)) {
                 d.field("Executable", &p.exe, Normal);
                 d.pair(
@@ -418,16 +410,10 @@ impl App {
                     fact("↑ Upload", rate(p.tx_bps), Purple),
                 );
             }
-        }
-        if indices.len() > 1 {
-            d.section("Devices");
-            for &i in indices {
+            for &i in group {
                 let a = &s.access[i];
-                d.field(
-                    age(s.at - a.since),
-                    format!("{}  ·  {}", a.device, timestamp(a.since)),
-                    Normal,
-                );
+                let since = format!("{} · since {}", a.device, timestamp(a.since));
+                d.field(age(s.at - a.since), since, Normal);
             }
         }
         if let Some(c) = s.sources.iter().find(|c| c.name == resource) {
@@ -512,7 +498,6 @@ impl App {
         let has = |v: &str| v.to_lowercase().contains(query);
         match &r.subject {
             Subject::Cells => false,
-            Subject::Group(exe, ids) => has(exe) || ids.iter().any(|id| has(&id.to_string())),
             Subject::Event(i) => {
                 let e = &self.update.events[*i];
                 has(&e.detail)
@@ -522,16 +507,6 @@ impl App {
                     || has(&timestamp(e.start))
                     || has(&e.at.to_string())
                     || e.pid.is_some_and(|pid| has(&pid.to_string()))
-            }
-            Subject::Access(i) => {
-                self.access_dialog(&r.cells[0], i)
-                    .blocks
-                    .iter()
-                    .any(|b| match b {
-                        Block::Field(Fact(_, v, _)) => has(v),
-                        Block::Pair(Fact(_, a, _), Fact(_, b, _)) => has(a) || has(b),
-                        _ => false,
-                    })
             }
             Subject::Connection(i) => {
                 let c = &s.connections[*i];
@@ -548,8 +523,7 @@ impl App {
         match &r.subject {
             Subject::Connection(i) => self.connection_dialog(&s.connections[*i]),
             Subject::Event(i) => Self::event_dialog(&self.update.events[*i]),
-            Subject::Access(i) => self.access_dialog(&r.cells[0], i),
-            Subject::Cells | Subject::Group(..) => {
+            Subject::Cells => {
                 let mut d = Dialog::new(
                     tabs(self.page).get(self.tab).unwrap_or(&"Source"),
                     &r.cells[0],
@@ -559,17 +533,6 @@ impl App {
                 );
                 for (label, value) in headings.iter().zip(&r.cells).skip(1) {
                     d.field(*label, value, table::column_style(label, value, Normal));
-                }
-                if let Subject::Group(exe, ids) = &r.subject {
-                    d.field("Executable", exe, Normal);
-                    d.field(
-                        "PIDs",
-                        ids.iter()
-                            .map(u32::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        Blue,
-                    );
                 }
                 d
             }

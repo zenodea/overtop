@@ -2,9 +2,7 @@
 use super::{view::*, world::*, *};
 
 const SMALLEST: (usize, usize) = (80, 24);
-const SHORT: [&str; 9] = [
-    "Over", "Net", "Graph", "Priv", "Sys", "Proc", "Table", "Hist", "Set",
-];
+const SHORT: [&str; 7] = ["Over", "Net", "Sys", "Priv", "Graph", "Hist", "Set"];
 
 pub(super) fn line(c: &mut Canvas, x: usize, y: usize, n: usize, text: &str, style: Style) {
     if width(text) <= n {
@@ -140,9 +138,11 @@ impl View {
         for y in [1, h - 2] {
             c.put(0, y, &"─".repeat(w), p.faint);
         }
-        if self.page < 2 && w >= 110 {
+        if self.page < 2 && self.tab == 0 && w >= 110 {
             c.put(w - 40, 1, "┬", p.faint);
-            c.put(w - 40, h - 2, "┴", p.faint);
+            if self.dock == 0 {
+                c.put(w - 40, h - 2, "┴", p.faint);
+            }
         }
         let used: Vec<_> = self
             .devices
@@ -172,11 +172,13 @@ impl View {
             3 => SHORT[i].into(),
             _ => String::new(),
         };
-        let dot = |i: usize| (i == 3 && lead.is_some()) || (i == HISTORY && findings);
+        let dot = |i: usize| (i == PRIVACY && lead.is_some()) || (i == HISTORY && findings);
+        // The settings only show up while they are open.
+        let count = if self.page == SETTINGS { 7 } else { 6 };
         let gap = |level: usize| if level == 0 { 3 } else { 2 };
         let long = |level: usize| {
-            let tabs = (0..9).map(|i| width(&name(i, level)) + 2 + 2 * usize::from(dot(i)));
-            tabs.sum::<usize>() + 8 * gap(level) + if level < 2 { 15 } else { 1 }
+            let tabs = (0..count).map(|i| width(&name(i, level)) + 2 + 2 * usize::from(dot(i)));
+            tabs.sum::<usize>() + count * gap(level) + if level < 2 { 15 } else { 1 }
         };
         let level = (0..5).find(|l| long(*l) + right <= w).unwrap_or(4);
         let mut x = if level < 2 {
@@ -186,15 +188,14 @@ impl View {
         };
         let mut hits = vec![];
         let mut mark = (0, 0);
-        for i in 0..9 {
+        for i in 0..count {
             let (on, start) = (i == self.page, x);
-            x = c.ink(
-                x,
-                0,
-                &(i + 1).to_string(),
-                if on { p.accent } else { p.faint },
-                on,
-            ) + 1;
+            let key = if i == SETTINGS {
+                ",".into()
+            } else {
+                (i + 1).to_string()
+            };
+            x = c.ink(x, 0, &key, if on { p.accent } else { p.faint }, on) + 1;
             x = c.ink(
                 x,
                 0,
@@ -206,7 +207,7 @@ impl View {
                 mark = (start, x - start);
             }
             if dot(i) {
-                let tone = if i == 3 { sign } else { p.warn };
+                let tone = if i == PRIVACY { sign } else { p.warn };
                 x = c.bold(x, 0, " ●", mix(p.bg, tone, 0.5 + 0.5 * self.pulse()));
             }
             hits.push((start, x));
@@ -250,44 +251,59 @@ impl View {
     }
 
     fn help(&self, c: &mut Canvas) {
-        const KEYS: [(&str, &str); 24] = [
+        const MOVE: [(&str, &str); 9] = [
             ("j k", "down, up"),
             ("h l", "left, right"),
             ("^d ^u", "half a page"),
             ("^f ^b", "a whole page"),
             ("gg G", "first, last"),
             ("zt zz zb", "row to top, mid, end"),
-            ("H L 1-9", "switch tab"),
-            ("gt gT", "next, previous tab"),
-            ("enter l", "open details"),
-            ("esc h", "close details"),
+            ("H L 1-6", "switch tab"),
+            ("s", "next section"),
+            (",", "settings"),
+        ];
+        const LOOK: [(&str, &str); 9] = [
+            ("enter", "open, close"),
             ("i", "inspect everything"),
+            ("J K", "scroll the panel"),
+            ("esc", "close, clear"),
             ("A-Z", "sort by a lit letter"),
             ("/", "filter"),
             ("f", "filter one column"),
-            ("space", "freeze, or back to live"),
-            ("t", "timeline"),
-            ("← →", "step through the past"),
-            (":", "jump to a time"),
-            ("!", "act on a process"),
-            ("d", "dismiss a finding"),
             ("c", "what can be seen"),
             ("click", "tab, row or heading"),
+        ];
+        const TIME: [(&str, &str); 4] = [
+            ("space", "freeze, back to live"),
+            ("t", "timeline"),
+            ("← →", "step in the past"),
+            (":", "jump to a time"),
+        ];
+        const ACT: [(&str, &str); 4] = [
+            ("!", "act on a process"),
+            ("d", "dismiss a finding"),
             ("?", "these keys"),
             ("q", "quit"),
         ];
         let p = palette();
-        let (n, h) = (74, KEYS.len() / 2 + 4);
-        let (x, y) = ((c.w - n) / 2, (c.h - h) / 2);
-        c.dim();
-        for yy in y..y + h {
-            c.clear(x - 1, yy, n + 2);
-        }
-        frame(c, x, y, n, h, "Keys");
-        for (i, (k, what)) in KEYS.iter().enumerate() {
-            let (cx, cy) = (x + 4 + i % 2 * (n / 2 - 1), y + 2 + i / 2);
-            c.bold(cx, cy, k, p.accent);
-            c.put(cx + 11, cy, what, p.text);
+        let wide = c.w >= 110;
+        let cells = grid(2, 2, 0, c.w, 3);
+        let tall = MOVE.len() + 2;
+        let groups: [(&str, &[(&str, &str)]); 4] = [
+            ("Move", &MOVE),
+            ("Look", &LOOK),
+            ("Time", &TIME),
+            ("Act", &ACT),
+        ];
+        let air = if c.h >= 40 { 2 } else { 1 };
+        for (i, (name, keys)) in groups.iter().enumerate() {
+            let (_, x, n) = cells[i % 2];
+            let y = 2 + i / 2 * (tall + air - 1);
+            self.section(c, x, y, n, name, "");
+            for (j, (key, what)) in keys.iter().enumerate() {
+                c.bold(x + 2, y + 1 + j, key, p.accent);
+                c.put(x + if wide { 18 } else { 13 }, y + 1 + j, what, p.text);
+            }
         }
     }
 }
@@ -299,34 +315,46 @@ impl App {
         self.view.row_hits.borrow_mut().clear();
         self.view.head_hits.borrow_mut().clear();
         self.view.page_hits.borrow_mut().clear();
+        self.view.tab_hits.borrow_mut().clear();
         for t in self.view.tweens.borrow_mut().values_mut() {
             t.seen = false;
         }
         if w < SMALLEST.0 || h < SMALLEST.1 {
             self.view.cramped(&mut c);
         } else {
+            // The page makes room for the panel, so nothing is ever covered.
+            let dock = self.dialog.as_ref().filter(|_| !self.help).map_or(0., |d| {
+                let full = (d.tall(w) + 1).min(((h - 4) * 9 / 20).max(9));
+                self.view.tween("dock", full as f64, 0.24, 0.)
+            });
+            let dock = dock.round() as usize;
+            self.view.dock = dock;
+            c.h = h - dock;
             self.page(&mut c);
+            (c.h, c.floor) = (h, h);
             self.bars(&mut c);
+            if dock > 1
+                && let Some(dialog) = &mut self.dialog
+            {
+                dialog.draw(&self.view, &mut c, h - 1 - dock, dock - 1);
+            }
             if let Some(timeline) = &mut self.timeline {
                 timeline.draw(&mut c, w, h);
-            } else if let Some(dialog) = &mut self.dialog {
-                dialog.draw(&mut c, w, h);
-                let rail = self.view.tween("dialog", 1., 0.42, 0.);
-                dialog.highlight(&mut c, rail);
-            } else if self.help {
-                self.view.help(&mut c);
             }
         }
         self.view.tweens.borrow_mut().retain(|_, t| t.seen);
         c
     }
     fn page(&mut self, c: &mut Canvas) {
+        if self.help {
+            return self.view.help(c);
+        }
         match self.page {
-            0 => self.view.overview(c),
-            1 => self.view.network(c),
-            2 => self.view.graphs(c),
-            3 => self.view.privacy(c),
-            4 => self.view.system(c),
+            OVERVIEW if self.tab == 0 => self.view.overview(c),
+            NETWORK if self.tab == 0 => self.view.network(c),
+            SYSTEM if self.tab == 0 => self.view.system(c),
+            PRIVACY => self.view.privacy(c),
+            GRAPHS => self.view.graphs(c),
             _ => {
                 // Sorting hundreds of rows is for new data and key presses, not for every frame.
                 let table = self.ready.take().unwrap_or_else(|| self.table());
@@ -378,12 +406,11 @@ impl App {
             self.view.keys_bar(c, keys, p.text);
             return;
         }
-        if self.dialog.is_some() {
+        if self.help {
             self.view
-                .keys_bar(c, &[("j k", "scroll"), ("esc", "close")], p.muted);
+                .keys_bar(c, &[("any key", "back"), ("q", "quit")], p.muted);
             return;
         }
-        let open = self.page < LIVE && self.view.open[self.page];
         let mut keys = vec![];
         if self.mode != Mode::Live {
             keys.extend([("← →", "step"), ("space", "back to live")]);
@@ -392,28 +419,50 @@ impl App {
         if !self.query.is_empty() {
             keys.extend([("/", filter.as_str()), ("esc", "clear")]);
         }
-        keys.extend(match self.page {
-            0 | 1 if open => vec![("j k", "move"), ("h", "close"), ("i", "inspect")],
-            0 | 1 => vec![("j k", "move"), ("l", "details"), ("A-Z", "sort")],
-            2 => vec![],
-            3 | 4 if open => vec![("h j k l", "move"), ("enter", "close"), ("i", "inspect")],
-            3 | 4 => vec![("h j k l", "move"), ("enter", "details")],
-            SETTINGS => vec![("j k", "move"), ("h l", "section"), ("enter", "change")],
-            _ => vec![("j k", "move"), ("h l", "section"), ("enter", "inspect")],
-        });
-        if self.page == PROCESSES {
+        let child = view::member(&self.view.pick[OVERVIEW]).1.is_some();
+        if let Some(d) = &self.dialog {
+            keys.push(("j k", "move"));
+            if d.max_scroll > 0 {
+                keys.push(("J K", "scroll"));
+            }
+            keys.push(("esc", "close"));
+        } else if self.live() {
+            let open = self.view.open[self.page];
+            keys.extend(match self.page {
+                OVERVIEW if child => vec![("j k", "move"), ("h", "fold"), ("enter", "inspect")],
+                OVERVIEW | NETWORK if open => {
+                    vec![("j k", "move"), ("h", "close"), ("i", "inspect")]
+                }
+                OVERVIEW | NETWORK => vec![("j k", "move"), ("l", "open"), ("A-Z", "sort")],
+                GRAPHS => vec![],
+                _ if open => vec![("h j k l", "move"), ("enter", "close"), ("i", "inspect")],
+                _ => vec![("h j k l", "move"), ("enter", "details")],
+            });
+        } else {
+            let enter = if self.page == SETTINGS {
+                "change"
+            } else {
+                "inspect"
+            };
+            keys.extend([("j k", "move"), ("enter", enter)]);
+        }
+        if tabs(self.page).len() > 1 {
+            keys.push(("s", "section"));
+        }
+        keys.push(("?", "keys"));
+        if self.page == OVERVIEW && (child || self.tab > 0) {
             keys.push(("!", "act"));
         }
         if (self.page, self.tab) == (HISTORY, 1) {
             keys.push(("d", "dismiss"));
         }
-        if self.page != 2 && self.query.is_empty() {
+        if self.page != GRAPHS && self.query.is_empty() {
             keys.push(("/", "filter"));
         }
         if self.mode == Mode::Live {
             keys.push(("t", "timeline"));
         }
-        keys.extend([("H L", "tabs"), ("?", "keys"), ("q", "quit")]);
+        keys.extend([("H L", "tabs"), ("q", "quit")]);
         self.view.keys_bar(c, &keys, p.muted);
     }
 }

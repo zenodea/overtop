@@ -1,12 +1,13 @@
-//! The five live pages. Each lays itself out again every frame from the world it is given.
+//! The live pages. Each lays itself out again every frame from the world it is given.
 use super::{panel::*, view::*, world::*, *};
 use std::collections::BTreeMap;
 
 impl View {
     fn app_table(&self, b: &mut Canvas, (x, y, w, h): (usize, usize, usize, usize)) {
         let p = palette();
-        let rows = self.app_rows();
-        self.section(b, x, y, w, "Apps", &format!("{} running", rows.len()));
+        let rows = self.lines();
+        let apps = rows.iter().filter(|l| l.process.is_none()).count();
+        self.sections(b, w, &format!("{apps} running"));
         // Columns from the right. The optional ones leave first when it gets narrow.
         let end = x + w;
         let (trend, gpu, dev) = (w >= 74, w >= 84, w >= 104);
@@ -34,24 +35,62 @@ impl View {
             self.head(b, net + 3, "Devices", 'D', net + 10);
         }
         let room = h.saturating_sub(2);
-        let at = rows.iter().position(|r| *r.0 == self.pick[0]).unwrap_or(0);
+        let at = rows.iter().position(|r| r.key == self.pick[0]).unwrap_or(0);
         let skip = self.scroll(rows.len(), at, room);
-        for (j, (name, a)) in rows.iter().skip(skip).take(room).enumerate() {
+        for (j, line) in rows.iter().skip(skip).take(room).enumerate() {
             let yy = y + 2 + j;
+            let Line { key, name, app, .. } = line;
+            let (a, on) = (*app, *key == self.pick[0]);
+            if let Some(q) = line.process {
+                self.row(b, (x, yy, w), key, BEFORE, None);
+                let cpu_now = q.cpu.unwrap_or(0.);
+                let heat = p.heat(cpu_now / 100.);
+                let end = b.put(x + 2, yy, " └ ", p.faint);
+                let left = cpu - wide - 8;
+                let pid = q.pid.to_string();
+                let tone = if on { p.text } else { p.muted };
+                if trend {
+                    b.fit(end, yy, left.saturating_sub(end), &q.name, tone, on);
+                    b.right(tr, yy, &pid, p.faint);
+                } else {
+                    let space = left.saturating_sub(end + 9);
+                    let end = b.fit(end, yy, space, &q.name, tone, on);
+                    b.put(end + 1, yy, &pid, p.faint);
+                }
+                self.bar(
+                    b,
+                    (cpu - wide - 7, yy, wide),
+                    &format!("pid {}", q.pid),
+                    cpu_now / 100.,
+                    heat,
+                );
+                let percent = |v: f64| {
+                    if v < 0.05 {
+                        "-".into()
+                    } else {
+                        format!("{v:.1}")
+                    }
+                };
+                let tone = if cpu_now < 1. { p.muted } else { heat };
+                b.right(cpu, yy, &percent(cpu_now), tone);
+                b.right(mem, yy, &amount(q.ram as f64), p.muted);
+                if gpu {
+                    b.right(gp, yy, &percent(q.gpu.unwrap_or(0.)), p.muted);
+                }
+                self.rates(b, net, yy, q.rx_bps.unwrap_or(0), q.tx_bps.unwrap_or(0));
+                if dev {
+                    let held = data::access_for(&self.snap, q.pid).to_lowercase();
+                    b.fit(net + 3, yy, 13, &held, p.muted, false);
+                }
+                continue;
+            }
             let dying = self.row(b, (x, yy, w), name, a.born, a.gone);
             let fade = dying.map_or(0., |t| 0.45 + 0.4 * t);
             let soft = |c: Color| mix(c, p.bg, fade);
-            let idle = a.cpu < 0.5 && a.rx + a.tx == 0 && **name != self.pick[0];
+            let idle = a.cpu < 0.5 && a.rx + a.tx == 0 && !on;
             let color = soft(mix(p.app(name), p.muted, if idle { 0.6 } else { 0. }));
             let space = cpu - wide - 8 - (x + 2);
-            let e = b.fit(
-                x + 2,
-                yy,
-                space.saturating_sub(5),
-                name,
-                color,
-                **name == self.pick[0],
-            );
+            let e = b.fit(x + 2, yy, space.saturating_sub(5), name, color, on);
             if a.procs > 1 {
                 b.put(e + 1, yy, &format!("({})", a.procs), p.muted);
             }
@@ -338,7 +377,7 @@ impl View {
             .round() as usize;
         let bottom = h - 2;
         let gap = usize::from(panel > 1);
-        self.app_table(b, (0, 2, lw, bottom - 2 - panel - gap));
+        self.app_table(b, (0, 2, lw, (bottom - 2).saturating_sub(panel + gap)));
         if panel > 1 {
             self.details(b, (0, bottom - panel, lw, panel), bottom);
         }
@@ -367,17 +406,8 @@ impl View {
         let side = if w >= 110 { 38 } else { 0 };
         let lw = w - if side > 0 { side + 3 } else { 0 };
         let rows = self.conn_rows();
-        self.section(
-            b,
-            0,
-            2,
-            lw,
-            "Live Connections",
-            &format!(
-                "{} open",
-                rows.iter().filter(|r| r.1.gone.is_none()).count()
-            ),
-        );
+        let open = rows.iter().filter(|r| r.1.gone.is_none()).count();
+        self.sections(b, lw, &format!("{open} open"));
         let end = lw;
         let tr = end - 15;
         let trend = lw >= 100;
@@ -393,7 +423,7 @@ impl View {
         }
         self.flow_head(b, end);
         let sheet = self.sheet(b, (0, lw), self.link(&self.pick[1]));
-        let room = (h - 5).saturating_sub(sheet);
+        let room = h.saturating_sub(5 + sheet);
         let at = rows.iter().position(|r| r.0 == self.pick[1]).unwrap_or(0);
         let skip = self.scroll(rows.len(), at, room);
         for (j, (key, c, app, r)) in rows.iter().skip(skip).take(room).enumerate() {
@@ -534,7 +564,7 @@ impl View {
         self.section(b, 0, 2, w, "Network Usage", "60s");
         let (a, c) = (self.peak("rx2", rx, 60.), self.peak("tx2", tx, 60.));
         let (gx, gw) = (8, w - 8);
-        let half = (top - 4) / 2;
+        let half = top.saturating_sub(4) / 2;
         let mid = 4 + half;
         let line = |b: &mut Canvas, y: usize, t: &str, s: &Series, c: Color| {
             let e = b.bold(gx, y, &format!("{t} {}/s", amount(last(s))), c);
@@ -569,7 +599,7 @@ impl View {
         // Three loads side by side, always on an honest 0-100 scale.
         let y = mid + half + 3;
         let thirds = grid(3, 3, 0, w, 2);
-        let gh = ((h - y) / 2).saturating_sub(2).max(2);
+        let gh = (h.saturating_sub(y) / 2).saturating_sub(2).max(2);
         for (i, (t, s, c)) in [
             ("CPU", cpu, p.heat(last(cpu) / 100.)),
             ("Memory", ram, p.ram),
@@ -649,7 +679,11 @@ impl View {
         let col = |t: f64| {
             ((1. - (self.now - t) / secs).clamp(0., 1.) * (gw - 1) as f64).round() as usize
         };
-        let loose = if h >= 34 && !self.open[3] { 2. } else { 1. };
+        let loose = if h >= 34 && !self.open[PRIVACY] {
+            2.
+        } else {
+            1.
+        };
         let gap = self.tween("gap", loose, 0.24, loose);
         for (i, r) in SENSES.iter().enumerate() {
             let y = 4 + (i as f64 * gap).round() as usize;
@@ -718,7 +752,7 @@ impl View {
         }
         let y = y + 2;
         let n = w / 2 + 1;
-        self.overlook(b, (0, y, n - 2, h - 1 - y), true);
+        self.overlook(b, (0, y, n - 2, (h - 1).saturating_sub(y)), true);
         self.section(b, n, y, w - n, "History", "");
         for (i, d) in self
             .devices
@@ -749,7 +783,7 @@ impl View {
                 if d.to.is_none() { p.ok } else { p.muted },
             );
         }
-        self.sheet(b, (0, w), Some(self.about(&self.pick[3])));
+        self.sheet(b, (0, w), Some(self.about(&self.pick[PRIVACY])));
     }
 
     /// One box per thing being watched, outlined by how well it can be seen. A device in use
@@ -853,7 +887,11 @@ impl View {
             return;
         }
         let yy = y + 2 + cells.last().map_or(0, |c| c.0 + 1) * bh;
-        let name = if senses { &self.pick[3] } else { &self.side[1] };
+        let name = if senses {
+            &self.pick[PRIVACY]
+        } else {
+            &self.side[1]
+        };
         self.glance(
             b,
             (x + 2, yy, n - 2, (y + h).saturating_sub(yy)),
@@ -876,7 +914,7 @@ impl View {
                 break;
             }
             let key = format!("heat:{name}");
-            let on = self.pick[4] == key;
+            let on = self.pick[SYSTEM] == key;
             let v = part.sensors[0].1;
             let now = self.tween(&key, v, 0.8, v);
             let tone = p.temp(now);
@@ -950,7 +988,7 @@ impl View {
                 }
             }
         }
-        if self.open[4] {
+        if self.open[SYSTEM] {
             return;
         }
         let Some(part) = self.side[0]
@@ -989,7 +1027,7 @@ impl View {
         let hw = &self.snap.hardware;
         let load: Vec<_> = hw.load.iter().map(|v| format!("{v:.2}")).collect();
         let n = w / 2 - 1;
-        self.section(b, 0, 2, n, "Cores", &hw.cores.len().to_string());
+        self.sections(b, n, &hw.cores.len().to_string());
         let per = hw.cores.len().div_ceil(2).max(1);
         let halves = grid(2, 2, 2, n - 2, 3);
         for (i, v) in hw.cores.iter().enumerate() {
@@ -1023,16 +1061,17 @@ impl View {
             b.right(w, 8 + i, &v, p.text);
         }
         let y = 4 + per.max(8);
-        self.heat_cards(b, (0, y, n, h - 1 - y));
-        self.overlook(b, (x, y, w - x, h - 1 - y), false);
-        let heat = self.pick[4]
+        let left = (h - 1).saturating_sub(y);
+        self.heat_cards(b, (0, y, n, left));
+        self.overlook(b, (x, y, w - x, left), false);
+        let heat = self.pick[SYSTEM]
             .strip_prefix("heat:")
             .and_then(|n| self.parts.get(n).map(|part| (n, part)));
         self.sheet(
             b,
             (0, w),
             Some(heat.map_or_else(
-                || self.about(&self.pick[4]),
+                || self.about(&self.pick[SYSTEM]),
                 |(n, part)| {
                     Panel {
                         title: n.into(),

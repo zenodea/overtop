@@ -59,6 +59,15 @@ fn sample(at: i64) -> Update {
     }
 }
 
+/// The screen once everything has slid into place.
+fn settled(a: &mut App, w: usize, h: usize) -> String {
+    for _ in 0..2 {
+        a.view.tick += 2.;
+        a.render(w, h);
+    }
+    a.render(w, h).plain()
+}
+
 /// A busy machine: long names, odd characters, many of everything, and things that end.
 fn crowd(at: i64, round: usize) -> Update {
     let mut u = sample(at);
@@ -199,13 +208,25 @@ fn every_page_fits_every_window_in_every_mode() {
                         if w >= 80 && h >= 24 {
                             assert!(view.contains(name), "{name} {w}x{h}");
                         }
-                        for key in [Key::Ctrl('d'), Key::Enter, Key::Char('l'), Key::Char('j')] {
+                        for key in [
+                            Key::Ctrl('d'),
+                            Key::Char('l'),
+                            Key::Char('j'),
+                            Key::Char('i'),
+                            Key::Char('J'),
+                            Key::Char('j'),
+                            Key::Char('?'),
+                            Key::Char('?'),
+                            Key::Enter,
+                        ] {
                             let _ = a.handle(key);
+                            a.view.tick += 1.;
+                            a.render(w, h); // starts every slide
+                            a.view.tick += 1.;
                             a.render(w, h);
-                            if a.dialog.take().is_some() || a.prompt.take().is_some() {
-                                break;
-                            }
+                            a.prompt = None;
                         }
+                        a.dialog = None;
                         a.change(page, tab);
                     }
                 }
@@ -233,28 +254,69 @@ fn overview() {
 fn keys_reach_every_page_and_section() {
     let mut a = App::new(sample(now()), 0.);
     for (i, page) in PAGES.iter().enumerate() {
-        a.handle(Key::Char((b'1' + i as u8) as char)).unwrap();
+        let key = if i == SETTINGS {
+            ','
+        } else {
+            (b'1' + i as u8) as char
+        };
+        a.handle(Key::Char(key)).unwrap();
         assert!(a.render(150, 40).plain().contains(page));
         for tab in 0..tabs(i).len() {
             assert_eq!((a.page, a.tab), (i, tab));
-            if i > LIVE && i != SETTINGS && !a.table().rows.is_empty() {
+            if !a.live() && i != SETTINGS && !a.table().rows.is_empty() {
                 a.handle(Key::Enter).unwrap();
                 assert!(a.dialog.is_some());
                 a.render(80, 24);
                 a.handle(Key::Esc).unwrap();
+                assert!(a.dialog.is_none());
             }
-            if i >= LIVE {
-                a.handle(Key::Char('l')).unwrap();
-            }
+            a.handle(Key::Char('s')).unwrap();
         }
+        assert_eq!((a.page, a.tab), (i, 0));
     }
-    a.handle(Key::Char('L')).unwrap();
-    assert_eq!(a.page, 0);
-    for (key, page) in [('g', 0), ('T', 8), ('g', 8), ('t', 0), ('c', SETTINGS)] {
+    // Esc leaves the settings for the page they were opened from.
+    a.handle(Key::Esc).unwrap();
+    assert_eq!(a.page, HISTORY);
+    for (key, page) in [
+        ('L', 0),
+        ('H', HISTORY),
+        ('g', HISTORY),
+        ('t', 0),
+        ('c', SETTINGS),
+    ] {
         a.handle(Key::Char(key)).unwrap();
         assert_eq!(a.page, page);
     }
     assert_eq!(a.tab, 2);
+}
+
+#[test]
+fn an_app_unfolds_into_processes_that_can_be_picked() {
+    let mut a = App::new(sample(now()), 0.);
+    a.render(120, 40);
+    assert!(a.handle(Key::Char('!')).is_err()); // two processes, so which one?
+    for key in ['l', 'j', 'j'] {
+        a.handle(Key::Char(key)).unwrap();
+        a.render(120, 40);
+    }
+    assert_eq!(a.target().unwrap().pid, 202);
+    a.handle(Key::Enter).unwrap();
+    for _ in 0..2 {
+        a.view.tick += 1.; // let the panel slide up
+        a.render(120, 40);
+    }
+    assert!(a.render(120, 40).plain().contains("PID 202"));
+    a.handle(Key::Char('k')).unwrap(); // the panel follows the cursor
+    assert!(a.render(120, 40).plain().contains("PID 200"));
+    a.handle(Key::Char('j')).unwrap();
+    let mut next = sample(now() + 1);
+    next.snapshot.processes.pop();
+    a.accept(next);
+    assert!(a.render(120, 40).plain().contains("Exited"));
+    assert_eq!(a.view.pick[OVERVIEW], "Studio");
+    a.handle(Key::Esc).unwrap();
+    a.handle(Key::Char('h')).unwrap();
+    assert!(a.view.unfolded.is_empty() && !a.view.open[OVERVIEW]);
 }
 
 #[test]
@@ -296,7 +358,7 @@ fn time_travel_is_read_only_and_back_live_recovers() {
     a.handle(Key::Right).unwrap();
     assert_eq!(a.update.snapshot.at, at - 20);
     assert!(a.handle(Key::Char('!')).is_err());
-    a.change(PROCESSES, 0);
+    a.change(OVERVIEW, 1);
     a.handle(Key::Char(' ')).unwrap();
     assert_eq!(a.update.snapshot.at, at);
     a.handle(Key::Char('!')).unwrap();
@@ -321,13 +383,9 @@ fn stream_time_excludes_handles_and_counts_overlapping_intervals_once() {
         update.events.push(e);
     }
     let mut a = App::new(update, 0.);
-    a.change(TABLES, 5);
+    a.change(PRIVACY, 0);
     a.inspect().unwrap();
-    assert!(
-        a.render(112, 32)
-            .plain()
-            .contains("2 observed streams · ~30s")
-    );
+    assert!(settled(&mut a, 112, 32).contains("2 observed streams · ~30s"));
     a.handle(Key::Esc).unwrap();
     a.ask(Prompt::Clear("all".into()));
     a.input = "no".into();
@@ -343,11 +401,12 @@ fn reported_names_are_marked_in_both_live_and_saved_views() {
     u.snapshot.access[0].resource = "Screen".into();
     u.events[0].app = "Zen (reported)".into();
     let mut a = App::new(u, 0.);
-    for (page, tab) in [(TABLES, 5), (HISTORY, 2)] {
+    a.view.pick[PRIVACY] = "Screen".into();
+    for (page, tab) in [(PRIVACY, 0), (HISTORY, 2)] {
         a.change(page, tab);
         a.query = "Zen".into();
         a.inspect().unwrap();
-        let view = a.render(110, 34).plain();
+        let view = settled(&mut a, 110, 34);
         assert!(view.contains("Reported by the app · not verified"));
     }
 }
@@ -369,9 +428,9 @@ fn connection_tracks_the_socket_not_row_position() {
     };
     u.snapshot.connections.push(socket.clone());
     let mut a = App::new(u, 0.);
-    a.change(TABLES, 0);
+    a.change(NETWORK, 0);
     a.inspect().unwrap();
-    let first = a.render(112, 27).plain();
+    let first = settled(&mut a, 112, 27);
     for text in [
         "Network / Connection",
         "rex  ·  PID 202",
@@ -394,15 +453,17 @@ fn connection_tracks_the_socket_not_row_position() {
         socket.clone(),
     ];
     a.accept(next);
-    assert!(a.render(86, 25).plain().contains("8.0K/s"));
+    assert!(settled(&mut a, 86, 25).contains("8.0K/s"));
     a.render(80, 24);
-    a.handle(Key::End).unwrap();
-    assert!(a.render(80, 24).plain().contains("Device access"));
+    for _ in 0..9 {
+        a.handle(Key::Char('J')).unwrap();
+    }
+    assert!(settled(&mut a, 80, 24).contains("Device access"));
     let mut reused = sample(at + 4);
     reused.snapshot.processes[1].start = at + 3;
     reused.snapshot.connections.push(socket);
     a.accept(reused);
-    assert!(a.render(90, 28).plain().contains("No longer observed"));
+    assert!(settled(&mut a, 90, 28).contains("No longer observed"));
 }
 
 #[test]
@@ -441,22 +502,14 @@ fn input_handles_group_only_for_the_same_process_and_keep_each_path() {
     let view = a.render(124, 36).plain();
     assert!(view.contains("Hyprland Input device") && view.contains("×2"));
     assert_eq!(access_for(&a.update.snapshot, 202), "Input ×2");
-    a.change(TABLES, 5);
-    assert_eq!(
-        a.table()
-            .rows
-            .iter()
-            .filter(|r| r.cells[0].starts_with("Input"))
-            .count(),
-        4
-    );
-    a.query = "/dev/input/event1".into();
-    assert_eq!(a.table().rows.len(), 1);
-    assert_eq!(a.current().unwrap().cells[5], "varies");
+    a.change(PRIVACY, 0);
+    a.view.pick[PRIVACY] = "Input".into();
+    assert_eq!(access_groups(&a.update.snapshot, "Input").len(), 4);
     a.inspect().unwrap();
-    let dialog = a.render(110, 34).plain();
-    assert!(dialog.contains("/dev/input/event0") && dialog.contains("/dev/input/event1"));
-    assert!(!dialog.contains("/dev/input/event2"));
+    let dialog = settled(&mut a, 160, 60);
+    for i in 0..5 {
+        assert!(dialog.contains(&format!("/dev/input/event{i}")));
+    }
     a.change(HISTORY, 2);
     assert_eq!(a.table().rows.len(), 3);
 }
@@ -465,7 +518,7 @@ fn input_handles_group_only_for_the_same_process_and_keep_each_path() {
 fn process_shortcuts_and_clicks_sort_reverse_and_scope_text_filters() {
     use Key::*;
     let mut a = App::new(sample(1_800_000_000), 0.);
-    a.change(PROCESSES, 0);
+    a.change(OVERVIEW, 1);
     a.width = 124;
     a.update.snapshot.processes[1].user = "200".into();
     let view = a.render(124, 36).plain();
@@ -502,10 +555,9 @@ fn process_shortcuts_and_clicks_sort_reverse_and_scope_text_filters() {
         a.handle(key).unwrap();
     }
     assert_eq!(a.current().unwrap().pid, Some(202));
-    a.handle(Char('l')).unwrap();
-    assert!(a.filter_column.is_none() && a.query.is_empty());
-    a.change(PROCESSES, 2);
     a.handle(Char('s')).unwrap();
+    assert!(a.filter_column.is_none() && a.query.is_empty());
+    a.change(OVERVIEW, 2);
     assert!(a.table().sort.is_none());
 }
 
@@ -527,18 +579,6 @@ fn timeline_is_modal_and_expired_frames_never_fall_back_to_other_samples() {
 }
 
 #[test]
-fn app_groups_have_no_process_controls() {
-    let mut app = App::new(sample(now()), 0.);
-    app.change(PROCESSES, 1);
-    let table = app.table();
-    assert_eq!(table.rows.len(), 1);
-    assert_eq!(table.rows[0].cells[1], "2");
-    assert!(app.handle(Key::Char('!')).is_err());
-    app.query = "missing".into();
-    assert!(app.table().rows.is_empty());
-}
-
-#[test]
 fn the_cursor_follows_its_row_through_new_samples() {
     let load = |at, loads: [f64; 3]| {
         let mut u = sample(at);
@@ -554,7 +594,7 @@ fn the_cursor_follows_its_row_through_new_samples() {
         u
     };
     let mut a = App::new(load(100, [30., 20., 10.]), 0.);
-    a.change(PROCESSES, 0);
+    a.change(OVERVIEW, 1);
     a.render(100, 30);
     a.handle(Key::Char('j')).unwrap();
     assert_eq!(a.current().unwrap().pid, Some(301));
@@ -586,25 +626,25 @@ fn the_cursor_follows_its_row_through_new_samples() {
 fn open_inspectors_follow_their_process_and_device() {
     let mut a = App::new(sample(100), 0.);
     a.handle(Key::Char('i')).unwrap();
-    assert!(a.render(110, 34).plain().contains("68.2%"));
+    assert!(settled(&mut a, 110, 34).contains("68.2%"));
     let mut next = sample(102);
     next.snapshot.processes[0].cpu = Some(12.3);
     a.accept(next);
-    let view = a.render(110, 34).plain();
+    let view = settled(&mut a, 110, 34);
     assert!(view.contains("12.3%") && !view.contains("68.2%"));
     let mut next = sample(104);
     next.snapshot.processes[0].start = 103; // the number went to another process
     a.accept(next);
-    let view = a.render(110, 34).plain();
+    let view = settled(&mut a, 110, 34);
     assert!(view.contains("Exited") && view.contains("12.3%"));
 
     a.change(3, 0);
     a.handle(Key::Char('i')).unwrap();
-    assert!(a.render(110, 34).plain().contains("STREAMING"));
+    assert!(settled(&mut a, 110, 34).contains("STREAMING"));
     let mut next = sample(106);
     next.snapshot.access.clear();
     a.accept(next);
-    assert!(a.render(110, 34).plain().contains("No longer in use"));
+    assert!(!settled(&mut a, 110, 34).contains("STREAMING"));
 }
 
 #[test]
@@ -644,22 +684,18 @@ fn the_listening_app_is_named_instead_of_the_sound_server() {
         ..Default::default()
     });
     let mut a = App::new(u, 0.);
-    let view = a.render(150, 40).plain();
+    let view = settled(&mut a, 150, 40);
     assert!(view.contains("zen · microphone") && !view.contains("pipewire ·"));
     let zen = view.lines().find(|l| l.contains(" zen ")).unwrap();
     assert!(zen.contains("microphone"));
     a.change(3, 0);
     a.handle(Key::Char('i')).unwrap();
-    assert!(
-        a.render(150, 40)
-            .plain()
-            .contains("Reported by the app · not verified")
-    );
+    assert!(settled(&mut a, 150, 40).contains("Reported by the app · not verified"));
     // Without a known listener the sound server is all there is to show.
     let mut next = sample(1_800_000_002);
     next.snapshot.processes = a.update.snapshot.processes.clone();
     next.snapshot.access = a.update.snapshot.access[1..].to_vec();
     a.handle(Key::Esc).unwrap();
     a.accept(next);
-    assert!(a.render(150, 40).plain().contains("pipewire · microphone"));
+    assert!(settled(&mut a, 150, 40).contains("pipewire · microphone"));
 }

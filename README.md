@@ -26,20 +26,18 @@ History starts when the recorder starts. It cannot reconstruct activity while st
 
 | Key | View |
 | --- | --- |
-| `1` | Overview: apps with their resource use, devices in use, system load, traffic and recent activity |
-| `2` | Live connections with their state, age and rates; traffic, socket states and listening ports |
-| `3` | CPU, memory, GPU and traffic over time, and the busiest apps |
-| `4` | Device use over the last ten minutes, what each sense can see, and who used it |
-| `5` | CPU cores, load, temperatures and every source Overtop reads from |
-| `6` | Processes, apps grouped by executable or name, process tree, I/O |
-| `7` | Every socket, listener, interface, packet counter, host, device, hardware reading, metric and diagnostic |
-| `8` | Recent history by category, including process lifetimes and monitoring gaps. Findings carry evidence and severity; `d` dismisses one for this UI session only |
-| `9` | Settings: `Enter` toggles or edits a value; storage and coverage sit next to it |
+| `1` | Overview: apps with their resource use, devices in use, system load, traffic and recent activity. Sections: all processes, the process tree, I/O |
+| `2` | Network: connections with their state, age and rates, traffic and listening ports. Sections: listeners, interfaces, packets, hosts, diagnostics |
+| `3` | System: CPU cores, load, temperatures and every source Overtop reads from. Sections: hardware readings, metrics |
+| `4` | Privacy: device use over the last ten minutes, what each sense can see, and who used it |
+| `5` | Graphs: CPU, memory, GPU and traffic over time, and the busiest apps |
+| `6` | History by category, including process lifetimes and monitoring gaps. Findings carry evidence and severity; `d` dismisses one for this UI session only |
+| `,` | Settings, storage and coverage. `Enter` toggles or edits a value, `Esc` goes back |
 
-- `H` / `L`, `Tab` / `Shift-Tab` or `gt` / `gT` change tabs. `j` / `k`, arrows and the mouse wheel move by row, `Ctrl-D` / `Ctrl-U` by half a page, `Ctrl-F` / `Ctrl-B` by a page, `gg` / `G` to the ends; `zt`, `zz` and `zb` place the current row. `h` / `l` move between boxes and sections, and close or open details. `?` lists all keys and `q` quits the UI.
-- `Enter` opens details below a live page, or the inspector on a table. `i` inspects the selected app, connection or device in full. `c` shows monitoring coverage.
-- `/` filters the **current window** of results while you type; `Esc` clears it. Press a lit letter of a heading, exactly as written, or click the heading to sort; repeat to reverse. For a column-only text filter in Processes, press `f` first, then the letter or heading. For example, `f` `I` filters PID. The process tree keeps its parent/child order.
-- A process inspector shows recent CPU/GPU/RAM graphs, parent, executable, device use and network activity; it queries bounded live file/thread metadata only when requested. Group RAM totals may count shared pages more than once.
+- `H` / `L`, `Tab` / `Shift-Tab` or `gt` / `gT` change tabs, and `s` moves to the next section of a tab. `j` / `k`, arrows and the mouse wheel move by row, `Ctrl-D` / `Ctrl-U` by half a page, `Ctrl-F` / `Ctrl-B` by a page, `gg` / `G` to the ends; `zt`, `zz` and `zb` place the current row. `?` lists all keys and `q` quits the UI.
+- `l` or `Enter` opens what the cursor is on and `h` closes it. An app unfolds into its processes. `i` inspects an app, process, connection or device in full, in a panel that follows the cursor; `J` / `K` scroll it. `c` shows monitoring coverage.
+- `/` filters the **current window** of results while you type; `Esc` clears it. Press a lit letter of a heading, exactly as written, or click the heading to sort; repeat to reverse. For a column-only text filter in Overview's Processes or I/O, press `f` first, then the letter or heading. For example, `f` `I` filters PID. The process tree keeps its parent/child order.
+- A process inspector shows recent CPU/GPU/RAM graphs, parent, executable, device use and network activity; it queries bounded live file/thread metadata only when requested. App RAM totals may count shared pages more than once.
 - `Space` freezes the display, not collection. `t` opens the timeline. Move by observation with `←` / `→` or the wheel, click the time bar, jump about 10% with Page Up/Down, or use Home/End. `Enter` inspects that sample, `Esc` cancels, `Space` returns to live. On an event the cursor starts at the latest available sample at or before it, or warns if it predates the oldest sample. The timeline range stays fixed until reopened. `:` accepts a duration ago (`5m`, `2h`, `1d`) or Unix seconds. After entering history, `←` / `→` step between actual samples.
 - The timeline uses elapsed time; graphs show successive samples, which may be unevenly spaced. Live graphs scroll continuously, up to one sample behind, so that they never have to guess. Horizontal utilization meters always use 0–100%. Only graphics ease between readings; the numbers show the current sample. The UI holds up to 90 recent frames and a bounded event list; use [CLI queries](docs/cli.md) for earlier or more precise searches.
 - `!` on a single live process opens manual actions. Type `pause`, `resume`, `terminate`, `kill`, `nice+`, `nice-` or Linux `affinity:0,2-4`, then retype the PID. Terminating a process can lose work. Process identity and ownership are rechecked; stale, historical, grouped and protected targets are rejected. Linux scheduling changes affect the main thread. Successful actions are logged when history is on. No automatic killing, permission revocation, network blocking or privileged helper.
@@ -71,7 +69,7 @@ Colors come from the terminal and follow it while the dashboard runs. Terminals 
 
 `—` means unobserved, not zero. `open` is a device handle or a running device without a confirmed reader. `streaming` is an observed active input route, which may be muted or virtual. A reported label isn't a verified PID. Permission is shown separately, usually `unknown`; Overtop does not infer grants from usage or read private permission databases. **None seen · partial** means nothing was observed through the available sources, not a guarantee that the resource is idle.
 
-On Linux, `Input ×10` can be one compositor such as Hyprland holding ten different input-device paths open. Inspect the row in **Tables → Devices** to see the paths and individual observation times. **History → Privacy** retains the separate events.
+On Linux, `Input ×10` can be one compositor such as Hyprland holding ten different input-device paths open. Press `i` on **Privacy → Input** to see the paths and individual observation times. **History → Privacy** retains the separate events.
 
 | Area | Linux | macOS backend (not yet tested on hardware) |
 | --- | --- | --- |
@@ -95,7 +93,7 @@ The history database is private to the account (directory `0700`, database `0600
 
 Individual events are stored separately from compressed snapshots. The daemon stores snapshots approximately every ten seconds or on privacy, detection and monitoring events. It keeps one per minute after a day, one per 15 minutes after a week, then prunes by age (90 days by default) and size (5 GiB target, adjustable). Older samples are selected, not peak-preserving summaries. The SQLite working files can temporarily exceed the target. Short spikes may not appear in saved graphs.
 
-To clear data, stop the daemon, open `9 → Storage`, select the category and follow the typed confirmation. The UI exits after successful deletion. Clearing an event category **does not** erase related data in snapshots or other events. Select `all` for all saved history. This is not forensic secure deletion.
+To clear data, stop the daemon, open Settings with `,` and go to Storage with `s`, select the category and follow the typed confirmation. The UI exits after successful deletion. Clearing an event category **does not** erase related data in snapshots or other events. Select `all` for all saved history. This is not forensic secure deletion.
 
 ## Checks
 

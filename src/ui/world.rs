@@ -171,6 +171,7 @@ pub(super) struct World {
     pub samples: usize,
     pub load: [Series; 5], // cpu, ram, gpu, down, up
     pub apps: BTreeMap<String, Program>,
+    pub family: HashMap<String, Vec<usize>>, // the processes of each app, busiest first
     pub conns: BTreeMap<(String, String), Conn>,
     pub devices: Vec<Device>,
     pub notes: VecDeque<Note>,
@@ -352,10 +353,12 @@ impl World {
             part.sensors = sensors;
         }
 
+        self.family.clear();
         let mut owner = HashMap::new();
         let mut fresh: BTreeMap<String, Program> = BTreeMap::new();
-        for p in &s.processes {
+        for (i, p) in s.processes.iter().enumerate() {
             let Some(name) = label(&s, p) else { continue };
+            self.family.entry(name.clone()).or_default().push(i);
             owner.insert(p.pid, name.clone());
             let a = fresh.entry(name).or_default();
             a.exe = p.exe.clone();
@@ -365,6 +368,10 @@ impl World {
             a.ram += p.ram;
             a.rx += p.rx_bps.unwrap_or(0);
             a.tx += p.tx_bps.unwrap_or(0);
+        }
+        for mine in self.family.values_mut() {
+            let cpu = |i: &usize| s.processes[*i].cpu.unwrap_or(0.);
+            mine.sort_by(|a, b| cpu(b).total_cmp(&cpu(a)));
         }
         let mut said = vec![];
         for (name, mut a) in fresh {

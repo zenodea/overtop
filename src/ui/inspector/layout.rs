@@ -28,10 +28,9 @@ impl Dialog {
         for item in &self.blocks {
             match item {
                 Block::Section(text) => {
-                    let start = width(text) + 3;
+                    let start = width(text) + 1;
                     lines.push(vec![
-                        (0, "▎".into(), Accent),
-                        (2, (*text).into(), Bold),
+                        (0, (*text).into(), Bold),
                         (start, "─".repeat(n.saturating_sub(start)), Dim),
                     ]);
                 }
@@ -85,69 +84,63 @@ impl Dialog {
         lines
     }
 
-    pub(in crate::ui) fn highlight(&self, c: &mut Canvas, t: f64) {
-        let (x, y, height) = self.rail;
-        let amount = t * t * (3. - 2. * t);
-        for i in 0..(amount * height as f64).ceil() as usize {
-            c.put(x, y + i, "┃", Accent);
-        }
+    /// The rows it would like, heading included.
+    pub(in crate::ui) fn tall(&self, w: usize) -> usize {
+        let (columns, n) = columns(w);
+        self.layout(n).len().div_ceil(columns) + 1
     }
 
-    pub(in crate::ui) fn draw(&mut self, c: &mut Canvas, w: usize, h: usize) {
-        let outer = (w - 6).min(84);
-        let left = (w - outer) / 2;
-        let n = outer - 6;
-        let badge = clip(&self.badge, n.saturating_sub(12));
-        let title_width = n - width(&badge) - 2;
+    /// Docked below the page. Wide windows read it in two columns.
+    pub(in crate::ui) fn draw(&mut self, v: &View, c: &mut Canvas, y: usize, h: usize) {
+        let (p, w) = (palette(), c.w);
+        let (columns, n) = columns(w);
+        let badge = clip(&self.badge, w / 3);
+        let note = format!("{badge}   {}", self.time);
+        let room = w.saturating_sub(width(&note) + width(&self.kind) + 9);
         let mut body = self.layout(n);
-        let title = if width(&self.title) > title_width {
-            body.splice(
-                0..0,
-                wrap(&self.title, n).into_iter().map(|s| vec![(0, s, Bold)]),
-            );
-            "Details"
+        let title = if width(&self.title) > room {
+            let full = wrap(&self.title, n).into_iter();
+            body.splice(0..0, full.map(|s| vec![(0, s, Bold)]));
+            format!("{}…", clip(&self.title, room.saturating_sub(1)))
         } else {
-            &self.title
+            self.title.clone()
         };
-        let rows = body.len().min(h - 9);
-        let height = rows + 5;
-        let top = (h - 2 - height) / 2;
-        let x = left + 3;
-        self.rail = (left, top + 1, height - 2);
-        c.dim();
-        let blank = " ".repeat(outer + 2);
-        for y in top..top + height {
-            c.put(left - 1, y, &blank, Normal);
-        }
-        frame(c, left, top, outer, height, &self.kind);
-        let stamp = format!(" {} ", self.time);
-        if !self.time.is_empty() && width(&stamp) + width(&self.kind) + 8 < outer {
-            c.put(left + outer - width(&stamp) - 2, top, &stamp, Dim);
-        }
-        line(c, x, top + 1, title_width, title, Bold);
-        c.put(x + n - width(&badge), top + 1, &badge, self.tone);
-        self.max_scroll = body.len() - rows;
+        v.section(c, 0, y, w, &title, &note);
+        c.put(3 + width(&title), y, &format!("{} ", self.kind), p.muted);
+        c.ink(w - width(&note), y, &badge, p.tone(self.tone), true);
+        let rows = h.saturating_sub(1);
+        self.max_scroll = body.len().saturating_sub(columns * rows);
         self.scroll = self.scroll.min(self.max_scroll);
-        for (i, row) in body.iter().skip(self.scroll).take(rows).enumerate() {
+        for (i, row) in body
+            .iter()
+            .skip(self.scroll)
+            .take(columns * rows)
+            .enumerate()
+        {
+            let x = 2 + i / rows * (n + 3);
             for (offset, text, style) in row {
-                c.put(x + offset, top + 3 + i, text, *style);
+                c.put(x + offset, y + 1 + i % rows, text, *style);
             }
         }
-        let y = top + height - 1;
-        c.put(x, y, " Esc close ", Dim);
-        if let Some(limit) = std::num::NonZeroUsize::new(self.max_scroll) {
-            let counter = format!(
-                " ↑↓ {}–{} / {} ",
-                self.scroll + 1,
-                self.scroll + rows,
-                body.len()
-            );
-            c.put(x + n - width(&counter), y, &counter, Accent);
-            let thumb = (rows * rows / body.len()).max(1);
-            let y = top + 3 + (rows - thumb) * self.scroll / limit;
-            for i in 0..thumb {
-                c.put(left + outer - 1, y + i, "┃", Accent);
+        if self.max_scroll > 0 && rows > 0 {
+            let thumb = (rows * columns * rows / body.len()).max(1);
+            let at = (rows - thumb) * self.scroll / self.max_scroll;
+            for i in 0..rows {
+                let (bar, tone) = if (at..at + thumb).contains(&i) {
+                    ("┃", p.accent)
+                } else {
+                    ("│", p.faint)
+                };
+                c.put(w - 1, y + 1 + i, bar, tone);
             }
         }
+    }
+}
+
+fn columns(w: usize) -> (usize, usize) {
+    if w >= 120 {
+        (2, (w - 7) / 2)
+    } else {
+        (1, w - 4)
     }
 }
