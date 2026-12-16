@@ -61,11 +61,6 @@ impl Collector {
             "unavailable",
             "No global screenshot audit feed; a single frame can fall between samples.",
         );
-        s.source(
-            "Clipboard",
-            "unavailable",
-            "No global audit feed for clipboard readers; clipboard contents are never inspected.",
-        );
     }
 }
 
