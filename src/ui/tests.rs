@@ -784,3 +784,32 @@ fn the_tree_sorts_siblings_and_keeps_them_below_their_parent() {
     a.handle(Key::Char('C')).unwrap();
     assert_eq!(pids(&a), [1, 3, 2, 4, 5, 6]);
 }
+
+#[test]
+fn nothing_shines_through_the_details() {
+    crate::terminal::know_colors();
+    let mut u = sample(now());
+    let link = |i: usize| Connection {
+        protocol: "TCP".into(),
+        remote: format!("192.0.2.{i}:443"),
+        state: "ESTABLISHED".into(),
+        since: u.snapshot.at,
+        ..Default::default()
+    };
+    let links: Vec<_> = (0..9).map(link).collect();
+    let mut a = App::new(u.clone(), 0.);
+    a.handle(Key::Char('l')).unwrap();
+    settled(&mut a, 150, 42);
+    u.snapshot.at += 2;
+    u.snapshot.connections = links;
+    a.view.live.now = a.view.tick;
+    a.accept(u);
+    let glows = |a: &mut App| {
+        let c = a.render(150, 42);
+        (24..39).any(|y| c.painted(60, y))
+    };
+    assert!(!glows(&mut a));
+    a.view.open[OVERVIEW] = false;
+    settled(&mut a, 150, 42); // the same rows do glow where they can be seen
+    assert!(glows(&mut a));
+}

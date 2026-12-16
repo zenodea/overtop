@@ -604,9 +604,15 @@ impl View {
         let value: String = f.value.chars().take(n.saturating_sub(6)).collect();
         let room = n.saturating_sub(width(&value) + 1);
         if let Some(part) = f.share {
-            let label = 16.min(room / 2);
+            // Among plain lines the meter is the dotted line itself. Meters of their own line up.
+            let (label, wide) = if key == "portrait" {
+                let label = width(&f.label);
+                (label, room.saturating_sub(label + 1))
+            } else {
+                let label = 16.min(room / 2);
+                (label, n.saturating_sub(label + 1 + 9))
+            };
             b.fit(x, y, label, &f.label, p.muted, false);
-            let wide = n.saturating_sub(label + 1 + 9);
             self.bar(
                 b,
                 (x + label + 1, y, wide),
@@ -648,8 +654,8 @@ impl View {
     /// The small version, under the boxes: headline, graph, facts in two columns.
     pub fn glance(&self, b: &mut Canvas, (x, y, n, h): (usize, usize, usize, usize), l: &Panel) {
         let p = palette();
-        if h == 0 {
-            return;
+        if h < 3 {
+            return; // a headline alone says nothing
         }
         let e = b.bold(x, y, &l.title, p.text) + 1;
         b.put(e, y, l.label, p.muted);
@@ -694,10 +700,10 @@ impl View {
         if panel < 2 {
             return 0;
         }
-        let (p, y) = (palette(), bottom - panel);
+        let y = bottom - panel;
         b.floor = bottom;
         for yy in y - 1..bottom {
-            b.put(x, yy, &" ".repeat(w), p.text);
+            b.clear(x, yy, w);
         }
         self.leaf(b, (x, y, w, full), l);
         b.floor = b.h;

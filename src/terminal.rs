@@ -148,6 +148,13 @@ pub struct Canvas {
     text: String,
 }
 
+/// Shades only exist when the terminal has told its colours.
+#[cfg(test)]
+pub fn know_colors() {
+    let slots = (0..=color::BG).map(|i| (i, (i * 9, i * 5, 90)));
+    color::apply(&slots.collect(), &Default::default());
+}
+
 impl Canvas {
     pub fn new(w: usize, h: usize) -> Self {
         Self {
@@ -241,6 +248,11 @@ impl Canvas {
                 cell.ink = Ink::PLAIN;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn painted(&self, x: usize, y: usize) -> bool {
+        self.cells[y * self.w + x].ink.bg.is_some()
     }
 
     fn glyph(&self, cell: Cell) -> &str {

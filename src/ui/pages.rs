@@ -357,7 +357,7 @@ impl View {
         let top = y + h - panel;
         b.floor = y + h;
         for yy in top..y + h {
-            b.put(0, yy, &" ".repeat(w), palette().text);
+            b.clear(0, yy, w); // the glow of a row below it must not shine through
         }
         if slot == OVERVIEW {
             self.details(b, (0, top, w, h));
