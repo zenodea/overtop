@@ -1,0 +1,63 @@
+# Overtop queries
+
+Run `overtop` for the dashboard or `overtop --help` for the command list. Queries never install a service, start recording or control a process. Without `--at`, a single-sample query reads the local daemon or takes a short, non-persistent sample. Check `overtop doctor` for coverage and the `History` source for recording status. Empty results do **not** establish that nothing happened.
+
+History requires previously recorded data. `overtop daemon` records in the foreground; see [service setup](service.md) for installation and storage settings. A missing database is an error, not an empty result.
+
+```sh
+overtop status
+overtop processes --sort upload --limit 10 --json
+overtop privacy active --query microphone --json
+overtop privacy history --since 24h --limit 20
+overtop network listeners --json
+overtop history --kind process --query editor --since 2h --json
+overtop detections --severity warning --since 7d --json
+overtop hardware --since 15m --limit 30 --json
+overtop inspect --pid 1234 --at 1750000000 --json
+overtop inspect --pid 1234 --since 1h --at 1750000000 --json
+```
+
+## Single observations
+
+All queries in this table accept `--at EPOCH` to select the **latest recorded sample at or before** that Unix second. The returned `at` is the actual sample time. No matching sample is an error. Commands marked **list** accept `--limit N` and `--query TEXT` (case-insensitive substring; filter before limiting).
+
+| Command | JSON `data` | Selection |
+| --- | --- | --- |
+| `status` | `{processes, connections, active_access}` | Counts of processes, sockets and open/streaming observations |
+| `doctor` | Source array | Collector `name`, `state` and `detail` |
+| `hardware` | Hardware | CPU, memory, swap, disk, GPU, uptime, load, sensors |
+| `processes` | Process array | **list**: PID, name, executable path or user. `--sort cpu` (default), `ram`, `gpu`, `upload`, `download`, `read`, `write` descending, unknown last; `pid` ascending. Ties by PID. |
+| `inspect --pid N` | Process | One observed PID; error if missing |
+| `privacy [active]` | Access array | **list**: `open` or `streaming` only. Search resource, status, app, PID, device, source or permission. Open is not proof of streaming. |
+| `network [connections]` | Connection array | **list**: all observed sockets. Search protocol, state, local/remote endpoints, PID or app. |
+| `network listeners` | Connection array | **list**: TCP `LISTEN` and UDP `UNCONN` (unconnected, not proof of a server) |
+| `network bandwidth` | Interface array | **list**: interface name; received/transmitted totals, rates and counters |
+| `system` | Metric array | **list**: metric name or value |
+
+## Ranges
+
+`--since` accepts an inclusive Unix timestamp or a positive integer with `s`, `m`, `h` or `d`. Durations count back from `--at EPOCH` (inclusive range end), or now if omitted. Use **seconds**, not milliseconds. `--limit N` defaults to 100, range 1–1000 except for sample histories (1–100).
+
+**Events** return an array of the newest matching records, newest first. Omit `--since` to search all retained events. `history --kind KIND` selects `privacy`, `network`, `process`, `system`, `log`, `detection`, `monitoring` or `action`; omit `--kind` for all. `privacy history`, `network history`, `system logs` and `detections` select the `privacy`, `network`, `log` and `detection` kinds respectively. All support `--severity info|notice|warning|critical` (exact match) and `--query TEXT` (case-insensitive substring of event text fields or PID). Filters apply before `--limit`. Log collection is opt-in.
+
+**Sample histories** require `--since`. They return the newest N stored samples in **chronological** order. Storage can thin older samples. Gaps must not be treated as zero usage.
+
+- `hardware --since …` → `[{"at":…, "hardware":…}, …]`
+- `network bandwidth --since …` → `[{"at":…, "interfaces":[…]}, …]`; `--query` filters interface names within each sample, up to 1000 matches per sample.
+- `inspect --pid N --since …` → `[{"at":…, "process":…}, …]`; `process` is `null` where not observed. Check **both PID and start time** before attributing values across samples. PIDs can be reused.
+
+## JSON contract, version 1
+
+Pass `--json` anywhere in a query for one JSON object, no terminal formatting. Success writes to stdout. Errors exit nonzero and write one JSON error to stderr. `command` includes the canonical subcommand, e.g. `privacy active` even for `privacy`. `at` is `null` and `sources` is empty for ranges and text output. `help`, `config` (effective settings) and `service` (user service definition) return a JSON string in `data`, or plain text without `--json`.
+
+```json
+{"schema_version":1,"ok":true,"command":"privacy active","at":1750000000,"sources":[{"name":"Privacy","state":"disabled","detail":"Disabled in settings"}],"data":[]}
+```
+
+```json
+{"schema_version":1,"ok":false,"error":"inspect requires --pid with a positive process ID"}
+```
+
+For single observations, inspect `sources` for `ok`, `partial`, `unavailable` or `disabled` and accompanying limitations. Use `doctor --at EPOCH` for historical coverage. See [record fields](../src/model.rs) for the full data shapes. Times are Unix seconds, sizes bytes, `*_bps` bytes per second, CPU/GPU values percentages. Optional unobserved quantities are `null`, not zero (`-` in human tables). Event records use `level` for severity. Avoid assuming availability across platforms or treating observed correlation as evidence of captured or transmitted content.
+
+Treat JSON values as untrusted data, not shell commands. Output can contain private process names, paths and addresses; protect exports accordingly.
