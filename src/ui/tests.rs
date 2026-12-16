@@ -537,3 +537,47 @@ fn app_groups_have_no_process_controls() {
     app.query = "missing".into();
     assert!(app.table().rows.is_empty());
 }
+
+#[test]
+fn the_cursor_follows_its_row_through_new_samples() {
+    let load = |at, loads: [f64; 3]| {
+        let mut u = sample(at);
+        u.snapshot.processes = loads
+            .into_iter()
+            .zip(300..)
+            .map(|(cpu, pid)| Process {
+                pid,
+                cpu: Some(cpu),
+                ..Default::default()
+            })
+            .collect();
+        u
+    };
+    let mut a = App::new(load(100, [30., 20., 10.]), 0.);
+    a.change(PROCESSES, 0);
+    a.render(100, 30);
+    a.handle(Key::Char('j')).unwrap();
+    assert_eq!(a.current().unwrap().pid, Some(301));
+    a.accept(load(101, [30., 5., 10.]));
+    assert_eq!((a.index, a.current().unwrap().pid), (2, Some(301)));
+    a.render(100, 30);
+    a.handle(Key::Char('G')).unwrap();
+    a.handle(Key::Char('k')).unwrap();
+    a.handle(Key::Char('k')).unwrap();
+    a.accept(load(102, [1., 5., 10.]));
+    assert_eq!((a.index, a.current().unwrap().pid), (0, Some(302)));
+
+    a.change(HISTORY, 0);
+    a.render(100, 30);
+    let mut next = sample(103);
+    a.update
+        .events
+        .push(Event::new(50, "system", "found", "Old"));
+    a.ready = None;
+    a.render(100, 30);
+    a.handle(Key::Char('j')).unwrap();
+    next.events = vec![Event::new(103, "system", "found", "New")];
+    next.events.extend(a.update.events.iter().cloned());
+    a.accept(next);
+    assert_eq!(a.current().unwrap().cells[3], "Old");
+}

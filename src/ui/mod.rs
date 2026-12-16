@@ -141,11 +141,53 @@ impl App {
             }
         }
         if self.mode == Mode::Live {
-            self.update = latest;
-            self.ready = None;
+            self.replace(latest);
             self.refresh_socket();
         } else {
             self.pending = Some(latest);
+        }
+    }
+    /// New data re-sorts a table. The cursor stays with its row, at the same height on screen.
+    /// At the very top it stays there instead, to keep showing what comes first.
+    fn replace(&mut self, latest: Update) {
+        let old = self.ready.take();
+        let mark = (self.page >= LIVE && self.index > 0).then(|| {
+            let table = old.unwrap_or_else(|| self.table());
+            table.rows.get(self.index).map(|r| self.identity(r))
+        });
+        self.update = latest;
+        if let Some(mark) = mark.flatten() {
+            let table = self.table();
+            if let Some(i) = table.rows.iter().position(|r| self.identity(r) == mark) {
+                let top = &self.view.top[self.page];
+                top.set((top.get() + i).saturating_sub(self.index));
+                self.index = i;
+            }
+            self.ready = Some(table);
+        }
+    }
+    /// What a row is about, whatever its place or its readings.
+    fn identity(&self, r: &Row) -> String {
+        let s = &self.update.snapshot;
+        match &r.subject {
+            Subject::Event(i) => {
+                let e = &self.update.events[*i];
+                format!("{} {} {} {}", e.at, e.kind, e.title, e.detail)
+            }
+            Subject::Connection(i) => {
+                let c = &s.connections[*i];
+                format!("{} {} {} {:?}", c.protocol, c.local, c.remote, c.pid)
+            }
+            Subject::Access(group) => {
+                let a = group.first().map(|&i| &s.access[i]);
+                let a = a.map(|a| (&a.resource, &a.app, a.pid, &a.source));
+                a.map_or_else(|| r.cells[0].clone(), |a| format!("{a:?}"))
+            }
+            Subject::Group(exe, _) => format!("{exe} {}", r.cells[0]),
+            Subject::Cells => match r.pid {
+                Some(pid) => format!("{pid} {:?}", s.process(pid).map(|p| p.start)),
+                None => r.cells[0].clone(),
+            },
         }
     }
     fn change(&mut self, page: usize, tab: usize) {
