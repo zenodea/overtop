@@ -233,6 +233,21 @@ impl Store {
         Ok(out)
     }
 
+    /// Seek one end of a time range by primary key, without loading snapshot data.
+    pub(crate) fn sample_time(
+        &self,
+        since: i64,
+        until: i64,
+        latest: bool,
+    ) -> Result<Option<i64>, String> {
+        let sql = if latest {
+            "SELECT at FROM snapshots WHERE at BETWEEN ? AND ? ORDER BY at DESC LIMIT 1"
+        } else {
+            "SELECT at FROM snapshots WHERE at BETWEEN ? AND ? ORDER BY at LIMIT 1"
+        };
+        self.db.query(sql, &[Int(since), Int(until)])?.next_number()
+    }
+
     pub fn snapshot(&self, at: i64) -> Result<Option<Snapshot>, String> {
         Ok(self.series(i64::MIN, at, 1)?.pop())
     }

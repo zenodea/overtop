@@ -135,10 +135,7 @@ impl Db {
     }
 
     pub fn number(&self, sql: &str) -> Result<Option<i64>, String> {
-        let mut stmt = self.query(sql, &[])?;
-        Ok(stmt
-            .step()?
-            .then(|| unsafe { sqlite3_column_int64(stmt.1, 0) }))
+        self.query(sql, &[])?.next_number()
     }
 
     pub fn transaction(&self, f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
@@ -158,6 +155,12 @@ impl Statement<'_> {
             DONE => Ok(false),
             rc => self.0.check(rc).map(|()| false),
         }
+    }
+
+    pub fn next_number(&mut self) -> Result<Option<i64>, String> {
+        Ok(self
+            .step()?
+            .then(|| unsafe { sqlite3_column_int64(self.1, 0) }))
     }
 
     pub fn next_blob(&mut self) -> Result<Option<&[u8]>, String> {
