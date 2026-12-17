@@ -20,6 +20,7 @@ pub(super) struct Program {
     pub ram: u64,
     pub rx: u64,
     pub tx: u64,
+    pub io: u64, // read and written
     pub devices: Vec<String>,
     pub trend: Series,
     pub flow: [Series; 2], // down, up
@@ -180,8 +181,8 @@ pub(super) struct World {
     pub devices: Vec<Device>,
     pub notes: VecDeque<Note>,
     pub parts: BTreeMap<String, Part>,
-    pub flows: HashMap<&'static str, Series>, // extra histories for Overlook
-    pub heads: HashMap<String, String>,       // the live value in each Overlook box
+    pub flows: HashMap<&'static str, Series>, // extra histories for the panels
+    pub heads: HashMap<String, String>,       // the live value of each source
     pub names: HashMap<String, String>,       // what an input device calls itself
     pub usb: Vec<String>,
     known: [HashSet<String>; 2], // processes and connections of the last look
@@ -399,6 +400,7 @@ impl World {
             a.ram += p.ram;
             a.rx += p.rx_bps.unwrap_or(0);
             a.tx += p.tx_bps.unwrap_or(0);
+            a.io += p.read_bps.unwrap_or(0) + p.write_bps.unwrap_or(0);
         }
         for mine in self.family.values_mut() {
             let cpu = |i: &usize| s.processes[*i].cpu.unwrap_or(0.);
@@ -434,7 +436,7 @@ impl World {
                     said.push((name.clone(), "exited".into()));
                 }
                 a.gone = Some(now);
-                (a.cpu, a.gpu, a.rx, a.tx) = (0., 0., 0, 0);
+                (a.cpu, a.gpu, a.rx, a.tx, a.io) = (0., 0., 0, 0, 0);
             }
             a.seen >= 3 && now - a.gone.unwrap() < LINGER
         });
@@ -520,7 +522,7 @@ impl World {
         }
     }
 
-    /// Keep the histories that only Overlook shows.
+    /// Keep the histories that only the panels show.
     fn learn(&mut self) {
         let now = self.now;
         let seen: [HashSet<String>; 2] = [
@@ -547,7 +549,8 @@ impl World {
         self.known = seen;
         for (name, way) in [("packets in", "RX"), ("packets out", "TX")] {
             let tail = format!(" {way} packets/s");
-            let sum: f64 = self
+            // Not sum(): without any numbers that is minus zero.
+            let sum = self
                 .snap
                 .system
                 .iter()
@@ -555,7 +558,7 @@ impl World {
                     let card = m.name.strip_prefix("Network · ")?.strip_suffix(&tail)?;
                     physical(card).then(|| m.value.parse::<f64>().ok())?
                 })
-                .sum();
+                .fold(0., |a, b: f64| a + b);
             push(self.flows.entry(name).or_default(), now, sum);
         }
         let (rx, tx) = self
@@ -564,6 +567,14 @@ impl World {
             .fold((0, 0), |(r, t), c| (r + c.rx, t + c.tx));
         push(self.flows.entry("tcp in").or_default(), now, rx as f64);
         push(self.flows.entry("tcp out").or_default(), now, tx as f64);
+        let (read, written) = (self.snap.hardware.read_bps, self.snap.hardware.write_bps);
+        for (name, v) in [("disk read", read), ("disk written", written)] {
+            push(
+                self.flows.entry(name).or_default(),
+                now,
+                v.unwrap_or(0) as f64,
+            );
+        }
         if let Some(v) = self.battery().map(|v| v.0) {
             push(self.flows.entry("battery").or_default(), now, v);
         }
@@ -583,6 +594,34 @@ impl World {
                 (n, head)
             })
             .collect();
+    }
+
+    /// The numbers in "12 of 34 bytes", for everything recorded under such a name.
+    fn bytes(&self, group: &str) -> Vec<(&str, Vec<f64>)> {
+        let all = self.snap.system.iter().filter_map(|m| {
+            let words = m.value.split(' ').filter_map(|v| v.parse().ok());
+            Some((m.name.strip_prefix(group)?, words.collect()))
+        });
+        all.collect()
+    }
+    pub fn free(&self) -> Option<f64> {
+        self.bytes("Memory · Free").first()?.1.first().copied()
+    }
+    /// Name, used and total of every drive. Older samples only know the main one.
+    pub fn drives(&self) -> Vec<(&str, f64, f64)> {
+        let mut all: Vec<_> = self
+            .bytes("Storage · ")
+            .into_iter()
+            .filter_map(|(path, v)| {
+                let name = path.rsplit('/').next().filter(|n| !n.is_empty());
+                Some((name.unwrap_or("root"), *v.first()?, *v.get(1)?))
+            })
+            .collect();
+        let h = &self.snap.hardware;
+        if let (true, Some(used), Some(total)) = (all.is_empty(), h.disk_used, h.disk_total) {
+            all.push(("root", used as f64, total as f64));
+        }
+        all
     }
 
     pub fn battery(&self) -> Option<(f64, &str)> {

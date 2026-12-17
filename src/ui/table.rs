@@ -91,7 +91,7 @@ fn layout(t: &Table, w: usize) -> Vec<std::ops::Range<usize>> {
         let flex = if let Some(i) = t
             .headings
             .iter()
-            .position(|&label| matches!(label, "Event" | "Address"))
+            .position(|&label| matches!(label, "Event" | "Address" | "Evidence"))
         {
             i
         } else if cols.len() < 4 {

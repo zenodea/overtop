@@ -175,9 +175,10 @@ impl View {
                 // Small graphs: round each reading into a hill.
                 const HILL: [(f64, f64); 5] =
                     [(-0.5, 1.), (-0.25, 2.), (0., 3.), (0.25, 2.), (0.5, 1.)];
+                // Nothing sent or read is a thin line, only the time before is blank.
                 return HILL
                     .iter()
-                    .filter_map(|(o, k)| Some(k * value(series, t + o)?))
+                    .filter_map(|(o, k)| Some(k * value(series, t + o)?.max(1e-3)))
                     .sum::<f64>()
                     / 9.;
             }

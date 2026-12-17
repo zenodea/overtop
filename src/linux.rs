@@ -64,10 +64,23 @@ impl Collector {
         let stat = fs::read_to_string("/proc/stat").unwrap_or_default();
         let mut h = Hardware::default();
         self.cpu(&stat, &mut h);
-        memory(
-            &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
-            &mut h,
-        );
+        let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        memory(&info, &mut h);
+        if let Some(free) = field(&info, "MemFree:").and_then(number) {
+            s.system.push(Metric {
+                name: "Memory · Free".into(),
+                value: format!("{} bytes", free * 1024),
+            });
+        }
+        let info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        for path in drives(&info).into_iter().take(8) {
+            if let Some((used, total)) = space(&path).filter(|v| v.1 > 0) {
+                s.system.push(Metric {
+                    name: format!("Storage · {path}"),
+                    value: format!("{used} of {total} bytes"),
+                });
+            }
+        }
         h.uptime = text("/proc/uptime")
             .and_then(|v| v.split('.').next()?.parse().ok())
             .unwrap_or_default();
@@ -207,7 +220,7 @@ impl Collector {
     }
 
     fn disk(&mut self, h: &mut Hardware, elapsed: f64) {
-        if let Some((used, total)) = root_space() {
+        if let Some((used, total)) = space("/") {
             h.disk_used = Some(used);
             h.disk_total = Some(total);
         }
@@ -313,16 +326,38 @@ fn frequency() -> Option<u64> {
     )
 }
 
-fn root_space() -> Option<(u64, u64)> {
+/// Where each local drive is mounted. Network drives are left out: asking a lost one for its
+/// size can hang. A drive that is mounted more than once counts once, at its shortest path.
+fn drives(info: &str) -> Vec<String> {
+    let mut all: Vec<(String, &str)> = info
+        .lines()
+        .filter_map(|l| {
+            let (mount, device) = l.split_once(" - ")?;
+            let mut device = device.split(' ');
+            let (kind, source) = (device.next()?, device.next()?);
+            let real = source.starts_with("/dev/") && !source.starts_with("/dev/loop");
+            let path = mount.split(' ').nth(4)?.replace("\\040", " ");
+            (real && !matches!(kind, "squashfs" | "devtmpfs")).then_some((path, source))
+        })
+        .collect();
+    all.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0)));
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|v| seen.insert(v.1));
+    all.into_iter().map(|v| v.0).collect()
+}
+
+/// Used and total bytes of the drive a path is on.
+fn space(path: &str) -> Option<(u64, u64)> {
     // Linux statvfs starts with bsize, frsize, blocks, bfree. 32-bit libc ABIs differ.
     #[cfg(target_pointer_width = "64")]
     {
         unsafe extern "C" {
             fn statvfs(path: *const std::ffi::c_char, buf: *mut u64) -> c_int;
         }
+        let path = std::ffi::CString::new(path).ok()?;
         let mut buf = [0u64; 32];
         // SAFETY: NUL-terminated path, aligned storage exceeds Linux glibc/musl statvfs.
-        if unsafe { statvfs(c"/".as_ptr(), buf.as_mut_ptr()) } == 0 {
+        if unsafe { statvfs(path.as_ptr(), buf.as_mut_ptr()) } == 0 {
             return Some((
                 buf[2].checked_sub(buf[3])?.checked_mul(buf[1])?,
                 buf[2].checked_mul(buf[1])?,
@@ -398,6 +433,19 @@ fn sensors() -> Vec<Metric> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_local_drive_is_listed_once() {
+        let info = "\
+22 1 0:20 / /proc rw - proc proc rw
+30 1 0:30 /@home /home rw shared:1 - btrfs /dev/dm-1 rw
+29 1 0:30 /@ / rw shared:1 - btrfs /dev/dm-1 rw
+31 1 259:1 / /efi rw shared:2 - vfat /dev/nvme0n1p1 rw
+32 1 8:1 / /mnt/My\\040Disk rw - ext4 /dev/sda1 rw
+33 1 7:0 / /snap/core ro - squashfs /dev/loop0 ro
+34 1 0:50 / /mnt/nas rw - nfs4 192.0.2.1:/share rw";
+        assert_eq!(drives(info), ["/", "/efi", "/mnt/My Disk"]);
+    }
 
     #[test]
     fn stat_uses_kernel_field_numbers_even_for_unusual_names() {

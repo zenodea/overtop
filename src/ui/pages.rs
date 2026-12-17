@@ -758,7 +758,7 @@ impl View {
         }
         let y = y + 2;
         let n = w / 2 + 1;
-        self.overlook(b, (0, y, n - 2, (h - 1).saturating_sub(y)), true);
+        self.overlook(b, (0, y, n - 2, (h - 1).saturating_sub(y)));
         self.section(b, n, y, w - n, "History", "");
         for (i, d) in self
             .devices
@@ -794,10 +794,10 @@ impl View {
 
     /// One box per thing being watched, outlined by how well it can be seen. A device in use
     /// turns green. The chosen box explains itself below. Short windows get one line each.
-    fn overlook(&self, b: &mut Canvas, (x, y, n, h): (usize, usize, usize, usize), senses: bool) {
+    fn overlook(&self, b: &mut Canvas, (x, y, n, h): (usize, usize, usize, usize)) {
         let p = palette();
         self.section(b, x, y, n, "Overlook", "");
-        let all = self.sources(senses);
+        let all = self.sources();
         let room = h.saturating_sub(1);
         let mut cells = grid(all.len(), ((n + 1) / 18).min(4), x, n, 1);
         let boxed = cells.last().is_some_and(|c| (c.0 + 1) * 3 <= room);
@@ -814,8 +814,8 @@ impl View {
             let held = self.held(&s.name);
             let hot = held.filter(|d| !calm(&d.resource, &d.app));
             let (word, tone) = match s.state.as_str() {
-                "ok" => ("visible", if senses { p.muted } else { p.ok }),
-                "partial" => ("partial", if senses { p.muted } else { p.warn }),
+                "ok" => ("visible", p.muted),
+                "partial" => ("partial", p.muted),
                 "disabled" => ("off", p.faint),
                 _ => ("hidden", p.faint),
             };
@@ -878,10 +878,7 @@ impl View {
                 text,
                 if hot.is_some() {
                     p.on(&s.name)
-                } else if s.state == "unavailable"
-                    || s.state == "disabled"
-                    || (senses && held.is_none())
-                {
+                } else if s.state == "unavailable" || s.state == "disabled" || held.is_none() {
                     p.faint
                 } else {
                     p.text
@@ -893,15 +890,10 @@ impl View {
             return;
         }
         let yy = y + 2 + cells.last().map_or(0, |c| c.0 + 1) * bh;
-        let name = if senses {
-            &self.pick[PRIVACY]
-        } else {
-            &self.side[1]
-        };
         self.glance(
             b,
             (x + 2, yy, n - 2, (y + h).saturating_sub(yy)),
-            &self.about(name),
+            &self.about(&self.pick[PRIVACY]),
         );
     }
 
@@ -997,14 +989,15 @@ impl View {
         if self.open[SYSTEM] {
             return;
         }
-        let Some(part) = self.side[0]
+        let Some(part) = self
+            .heat
             .strip_prefix("heat:")
             .and_then(|n| self.parts.get(n))
         else {
             return;
         };
         let from = y + 3 + rows * ch;
-        let e = b.bold(x + 2, from - 1, &self.side[0][5..], p.text) + 1;
+        let e = b.bold(x + 2, from - 1, &self.heat[5..], p.text) + 1;
         let many = part.sensors.len();
         b.put(
             e,
@@ -1028,6 +1021,53 @@ impl View {
         }
     }
 
+    /// One line: a name, how full it is, and the same in numbers.
+    fn level(
+        &self,
+        b: &mut Canvas,
+        (x, y, n): (usize, usize, usize),
+        name: &str,
+        (part, text): (f64, String),
+        tone: Color,
+    ) {
+        let p = palette();
+        b.fit(x + 2, y, 10, name, p.muted, false);
+        let key = format!("level {x} {y} {name}");
+        self.bar(b, (x + 13, y, n.saturating_sub(25)), &key, part, tone);
+        b.right(x + n, y, &text, p.text);
+    }
+
+    /// A section of such lines that can be picked and opened. Returns the row after it.
+    fn levels(
+        &self,
+        b: &mut Canvas,
+        (x, y, n, end): (usize, usize, usize, usize),
+        title: &str,
+        note: &str,
+        lines: Vec<(&str, (f64, String), Color)>,
+    ) -> usize {
+        let p = palette();
+        if y + 1 >= end {
+            return end;
+        }
+        self.section(b, x, y, n, title, note);
+        let lit = if self.pick[SYSTEM] == title {
+            1.
+        } else {
+            self.glow(title)
+        };
+        b.bold(x + 2, y, title, mix(p.text, p.accent, lit));
+        let last = (y + 1 + lines.len()).min(end);
+        for (yy, (name, value, tone)) in (y + 1..last).zip(lines) {
+            self.level(b, (x, yy, n), name, value, tone);
+        }
+        for yy in y..last {
+            let key = title.to_string();
+            self.row_hits.borrow_mut().push((x, n, yy, key));
+        }
+        last + 1
+    }
+
     pub fn system(&self, b: &mut Canvas) {
         let (w, h, p) = (b.w, b.h - 1, palette());
         let hw = &self.snap.hardware;
@@ -1048,28 +1088,88 @@ impl View {
             );
             b.right(x + n, y, &format!("{v:.0}%"), p.text);
         }
-        let x = n + 2;
-        self.gauges(b, x, 2, w - x);
-        let io = format!(
-            "{}/s read · {}/s written",
-            amount(hw.read_bps.unwrap_or(0) as f64),
-            amount(hw.write_bps.unwrap_or(0) as f64)
-        );
-        for (i, (k, v)) in [
-            ("Disk I/O", io),
-            ("Load", load.join("  ")),
-            ("Uptime", span(hw.uptime as f64)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            b.put(x + 2, 8 + i, k, p.muted);
-            b.right(w, 8 + i, &v, p.text);
+        let (x, rows) = (n + 2, per.max(8));
+        let n = w - x;
+        let temp = self
+            .parts
+            .get("CPU")
+            .map(|c| format!("{:.0}°", c.sensors[0].1));
+        self.section(b, x, 2, n, "System", &temp.unwrap_or_default());
+        let part = |v: f64| (v / 100., format!("{v:.0}%"));
+        let of = |a: f64, z: f64| {
+            let v = a / z.max(1.);
+            (v, format!("{}  {:>3.0}%", amount(a), v * 100.))
+        };
+        let mut y = 3;
+        if let Some(v) = hw.cpu {
+            self.level(b, (x, y, n), "CPU", part(v), p.heat(v / 100.));
+            y += 1;
         }
-        let y = 4 + per.max(8);
+        if let Some(v) = hw.gpu {
+            self.level(b, (x, y, n), "GPU", part(v), p.heat(v / 100.));
+            y += 1;
+        }
+        if let (Some(used), Some(all)) = (hw.vram_used, hw.vram_total.filter(|v| *v > 0)) {
+            self.level(b, (x, y, n), "VRAM", of(used as f64, all as f64), p.ram);
+            y += 1;
+        }
+        if let Some((v, _)) = self.battery() {
+            let tone = if v < 15. {
+                p.err
+            } else if v < 35. {
+                p.warn
+            } else {
+                p.ok
+            };
+            self.level(b, (x, y, n), "Battery", part(v), tone);
+            y += 1;
+        }
+        let fan = hw.sensors.iter().find(|m| m.value.ends_with("RPM"));
+        let usb = (!self.usb.is_empty()).then(|| format!("{} plugged in", self.usb.len()));
+        for (k, v) in [
+            ("Load", Some(load.join("  "))),
+            (
+                "Clock",
+                hw.mhz.map(|m| format!("{:.1} GHz", m as f64 / 1000.)),
+            ),
+            ("Fan", fan.map(|m| m.value.clone())),
+            ("Uptime", Some(span(hw.uptime as f64))),
+            ("USB", usb),
+        ] {
+            if let (Some(v), true) = (v, y < 3 + rows) {
+                b.put(x + 2, y, k, p.muted);
+                b.right(w, y, &v, p.text);
+                y += 1;
+            }
+        }
+        let y = 4 + rows;
         let left = (h - 1).saturating_sub(y);
-        self.heat_cards(b, (0, y, n, left));
-        self.overlook(b, (x, y, w - x, left), false);
+        self.heat_cards(b, (0, y, x - 2, left));
+
+        let all = hw.ram_total as f64;
+        let used = hw.ram_used as f64;
+        let mut memory = vec![
+            ("Used", of(used, all), p.ram),
+            ("Available", of(all - used, all), p.ok),
+        ];
+        memory.extend(hw.cached.map(|v| ("Cached", of(v as f64, all), p.accent)));
+        memory.extend(self.free().map(|v| ("Free", of(v, all), p.rx)));
+        if hw.swap_total > 0 {
+            let swap = of(hw.swap_used as f64, hw.swap_total as f64);
+            memory.push(("Swap", swap, p.ram));
+        }
+        let y = self.levels(b, (x, y, n, h - 1), "Memory", &amount(all), memory);
+        let drives = self.drives();
+        let total = amount(drives.iter().map(|d| d.2).sum());
+        let drives = drives.iter().map(|d| (d.0, of(d.1, d.2), p.ram)).collect();
+        let y = self.levels(b, (x, y, n, h - 1), "Storage", &total, drives);
+        let room = (h - 1).saturating_sub(y);
+        if room >= 3 && !self.open[SYSTEM] {
+            let disk = self.about("Storage");
+            b.put(x + 2, y, disk.label, p.muted);
+            b.right(w, y, &disk.head, p.text);
+            self.live_graph(b, (x + 2, y + 1, n - 2, (room - 1).min(10) / 2 * 2), &disk);
+        }
         let heat = self.pick[SYSTEM]
             .strip_prefix("heat:")
             .and_then(|n| self.parts.get(n).map(|part| (n, part)));

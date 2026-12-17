@@ -561,7 +561,6 @@ impl App {
     }
     /// Everything known about the thing under the cursor of a live page.
     fn inspect_live(&mut self) -> Result<(), String> {
-        let s = &self.update.snapshot;
         let pick = self.view.pick[self.view.slot()].as_str();
         let dialog = match self.view.slot() {
             OVERVIEW => {
@@ -570,12 +569,7 @@ impl App {
             }
             NETWORK => self.view.socket(pick).map(|c| self.connection_dialog(c)),
             PRIVACY => Some(self.access_dialog(pick)),
-            _ => {
-                let mut t = Table::default();
-                t.sources(s);
-                let row = t.rows.iter().find(|r| r.cells[0] == pick);
-                row.map(|r| self.describe(r, &t.headings))
-            }
+            _ => None,
         };
         self.dialog = Some(dialog.ok_or("Nothing more to show here")?);
         Ok(())

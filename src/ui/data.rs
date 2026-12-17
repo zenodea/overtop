@@ -224,11 +224,21 @@ impl Table {
     fn metric(&mut self, name: &str, value: String) {
         self.add(vec![name.into(), value], Accent);
     }
-    pub fn sources(&mut self, s: &Snapshot) {
-        self.columns(&[("Source", 20), ("Coverage", 13), ("Evidence", 32)]);
+    fn sources(&mut self, s: &Snapshot, heads: &HashMap<String, String>) {
+        self.columns(&[
+            ("Source", 18),
+            ("Coverage", 13),
+            ("Now", 17),
+            ("Evidence", 32),
+        ]);
         for c in &s.sources {
             self.add(
-                vec![c.name.clone(), c.state.clone(), c.detail.clone()],
+                vec![
+                    c.name.clone(),
+                    c.state.clone(),
+                    heads.get(&c.name).cloned().unwrap_or_default(),
+                    c.detail.clone(),
+                ],
                 color(&c.state),
             );
         }
@@ -584,7 +594,7 @@ impl App {
             (HISTORY, 0) => t.events(e, "", &[]),
             (HISTORY, 1) => t.events(e, "detection", &self.dismissed),
             (HISTORY, _) => t.events(e, &kind.to_lowercase(), &[]),
-            (SETTINGS, 2) => t.sources(s),
+            (SETTINGS, 2) => t.sources(s, &self.view.heads),
             _ => self.settings_rows(&mut t),
         }
         if !self.query.is_empty() {

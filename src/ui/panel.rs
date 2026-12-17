@@ -95,7 +95,7 @@ impl World {
             .collect()
     }
 
-    /// What a panel shows about one Overlook box, right now.
+    /// What a panel shows about one source or part, right now.
     pub fn about(&self, name: &str) -> Panel<'_> {
         let (p, s, h) = (palette(), &self.snap, &self.snap.hardware);
         let mut l = Panel {
@@ -126,6 +126,27 @@ impl World {
             })
         };
         match name {
+            "Memory" => {
+                let (used, all) = (h.ram_used as f64, h.ram_total as f64);
+                l.label = "memory in use";
+                l.head = format!("{} of {}", amount(used), amount(all));
+                l.graph = vec![(&self.load[1], p.ram)];
+                l.max = Some(100.);
+                l.facts = self.biggest(|a| a.ram as f64, amount);
+            }
+            "Storage" => {
+                l.label = "read and written";
+                l.head = format!(
+                    "↓ {}  ↑ {}",
+                    rate(last("disk read")),
+                    rate(last("disk written"))
+                );
+                l.graph = flow("disk read", p.rx)
+                    .into_iter()
+                    .chain(flow("disk written", p.tx))
+                    .collect();
+                l.facts = self.biggest(|a| a.io as f64, rate);
+            }
             "Hardware" => {
                 l.label = "processor load";
                 l.head = format!("{:.0}% cpu", recent(&self.load[0], self.now));
@@ -627,7 +648,12 @@ impl View {
         b.right(x + n, y, &value, f.tone);
     }
 
-    fn live_graph(&self, b: &mut Canvas, (x, y, n, h): (usize, usize, usize, usize), l: &Panel) {
+    pub fn live_graph(
+        &self,
+        b: &mut Canvas,
+        (x, y, n, h): (usize, usize, usize, usize),
+        l: &Panel,
+    ) {
         let half = if l.graph.len() == 2 { h / 2 } else { h };
         for (i, (series, tone)) in l.graph.iter().enumerate() {
             let key = format!("live {} {i}", l.title);

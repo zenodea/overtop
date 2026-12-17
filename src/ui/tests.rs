@@ -899,3 +899,63 @@ fn it_opens_with_what_was_recorded_before() {
     assert_eq!(a.view.load[0].len(), 22);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn system_shows_memory_and_every_drive() {
+    let gib = 1u64 << 30;
+    let mut u = sample(now());
+    let h = &mut u.snapshot.hardware;
+    (h.ram_used, h.ram_total, h.cached) = (12 * gib, 48 * gib, Some(24 * gib));
+    (h.swap_used, h.swap_total) = (gib, 4 * gib);
+    (h.disk_used, h.disk_total) = (Some(300 * gib), Some(900 * gib));
+    let mut a = App::new(u.clone(), 0.);
+    a.change(SYSTEM, 0);
+    let line = |text: &str, name: &str| -> Option<String> {
+        let found = text.lines().find(|l| l.contains(name))?;
+        Some(found[found.find(name)?..].to_string())
+    };
+    // A sample from before drives were listed still knows the main one.
+    let old = settled(&mut a, 150, 42);
+    assert!(line(&old, "root ").unwrap().contains("300G   33%"), "{old}");
+    assert!(line(&old, "Free ").is_none());
+    for (name, value) in [
+        ("Memory · Free", format!("{} bytes", 6 * gib)),
+        (
+            "Storage · /",
+            format!("{} of {} bytes", 300 * gib, 900 * gib),
+        ),
+        (
+            "Storage · /mnt/Photos",
+            format!("{} of {} bytes", 50 * gib, 100 * gib),
+        ),
+    ] {
+        u.snapshot.system.push(Metric {
+            name: name.into(),
+            value,
+        });
+    }
+    let mut a = App::new(u, 0.);
+    a.change(SYSTEM, 0);
+    for (w, h) in [(150, 42), (80, 24)] {
+        let text = settled(&mut a, w, h);
+        for (name, value) in [
+            ("Used ", "12G   25%"),
+            ("Available ", "36G   75%"),
+            ("Cached ", "24G   50%"),
+            ("Free ", "6.0G   12%"),
+            ("Swap ", "1.0G   25%"),
+            ("root ", "300G   33%"),
+            ("Photos ", "50G   50%"),
+        ] {
+            let l = line(&text, name).unwrap_or_default();
+            assert!(l.contains(value), "{name} {l}\n{text}");
+        }
+        assert!(!text.contains("Overlook"));
+    }
+    // Both can be reached with the keys and opened.
+    a.view.pick[SYSTEM] = "Memory".into();
+    a.handle(Key::Char('j')).unwrap();
+    assert_eq!(a.view.pick[SYSTEM], "Storage");
+    a.handle(Key::Enter).unwrap();
+    assert!(settled(&mut a, 150, 42).contains("read and written"));
+}

@@ -16,7 +16,7 @@ pub(super) struct View {
     pub tab: usize,
     pub covered: bool,             // by the list of keys
     pub pick: [String; 6],         // by slot, like everything per table
-    pub side: [String; 2],         // what the two halves of System explain
+    pub heat: String,              // whose sensors System lists
     pub open: [bool; 6],           // the details of each
     pub chosen: Cell<Option<u32>>, // the process the sidebar is about
     pub query: String,
@@ -116,7 +116,7 @@ impl View {
             tab: 0,
             covered: false,
             pick: ["", "", "", "heat:CPU", "Microphone", ""].map(String::from),
-            side: ["heat:CPU", "Hardware"].map(String::from),
+            heat: "heat:CPU".into(),
             open: [false; 6],
             chosen: Cell::new(None),
             query: String::new(),
@@ -154,19 +154,14 @@ impl View {
                 self.pick[page] = keys.into_iter().next().unwrap_or_default();
             }
         }
-        let part = self.side[0].strip_prefix("heat:").unwrap_or("");
+        let part = self.heat.strip_prefix("heat:").unwrap_or("");
         if !self.parts.contains_key(part) {
             let first = self.parts.keys().next();
             let heat = first.map_or(String::new(), |n| format!("heat:{n}"));
-            if self.pick[SYSTEM] == self.side[0] {
-                let name = if heat.is_empty() {
-                    &self.side[1]
-                } else {
-                    &heat
-                };
-                self.pick[SYSTEM] = name.clone();
+            if self.pick[SYSTEM] == self.heat {
+                self.pick[SYSTEM] = if heat.is_empty() { "Memory" } else { &heat }.into();
             }
-            self.side[0] = heat;
+            self.heat = heat;
         }
     }
 
@@ -244,14 +239,14 @@ impl View {
         }
     }
 
-    /// What feeds Overlook: the private devices on one tab, everything else on the other.
-    pub fn sources(&self, senses: bool) -> Vec<&Source> {
+    /// What feeds Overlook: how well each private device can be seen.
+    pub fn sources(&self) -> Vec<&Source> {
         let place = |n: &str| SENSES.iter().position(|s| *s == n);
         let mut v: Vec<_> = self
             .snap
             .sources
             .iter()
-            .filter(|s| place(&s.name).is_some() == senses)
+            .filter(|s| place(&s.name).is_some())
             .collect();
         v.sort_by_key(|s| place(&s.name));
         v
@@ -260,8 +255,8 @@ impl View {
     pub fn select(&mut self, name: String) {
         let slot = self.slot();
         if self.pick[slot] != name {
-            if self.page == SYSTEM {
-                self.side[usize::from(!name.starts_with("heat:"))] = name.clone();
+            if self.page == SYSTEM && name.starts_with("heat:") {
+                self.heat = name.clone();
             }
             let old = std::mem::replace(&mut self.pick[slot], name);
             self.comet.extend(&[old]);

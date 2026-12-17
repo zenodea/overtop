@@ -563,6 +563,7 @@ impl App {
                 }
                 OVERVIEW | NETWORK => vec![("j k", "move"), ("l", "open"), ("A-Z", "sort")],
                 GRAPHS => vec![],
+                SYSTEM if open => vec![("h j k l", "move"), ("enter", "close")],
                 _ if open => vec![("h j k l", "move"), ("enter", "close"), ("i", "inspect")],
                 _ => vec![("h j k l", "move"), ("enter", "details")],
             });

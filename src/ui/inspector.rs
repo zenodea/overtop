@@ -534,6 +534,11 @@ impl App {
                 for (label, value) in headings.iter().zip(&r.cells).skip(1) {
                     d.field(*label, value, table::column_style(label, value, Normal));
                 }
+                if (self.page, self.tab) == (SETTINGS, 2) {
+                    for f in self.view.about(&r.cells[0]).facts {
+                        d.field(f.label, &f.value, Normal);
+                    }
+                }
                 d
             }
         }
