@@ -4,15 +4,11 @@ use std::net::{IpAddr, SocketAddr};
 #[derive(Default)]
 pub(super) struct Network {
     links: HashMap<String, [u64; 2]>,
-    sockets: HashMap<u64, Counters>,
+    sockets: HashMap<Key, (i64, Option<[u64; 2]>)>, // first seen, bytes in and out
 }
 
-struct Counters {
-    owner: Option<(u32, i64)>,
-    since: i64,
-    rx: u64,
-    tx: u64,
-}
+/// Owner, its start, protocol, local and remote address.
+type Key = (u32, i64, &'static str, String, String);
 
 fn interface(row: &str) -> Option<Interface> {
     // -ibnd reports the same interface for every address. Only <Link#> rows are totals;
@@ -45,7 +41,7 @@ fn interface(row: &str) -> Option<Interface> {
 }
 
 fn endpoint(addr: &str, v6: bool) -> Option<String> {
-    let (host, port) = addr.rsplit_once('.')?;
+    let (host, port) = addr.rsplit_once(if v6 { '.' } else { ':' })?;
     let port = if port == "*" {
         0
     } else {
@@ -63,62 +59,80 @@ fn endpoint(addr: &str, v6: bool) -> Option<String> {
     Some(SocketAddr::new(ip, port).to_string())
 }
 
+#[derive(Debug, PartialEq)]
 struct Socket {
-    connection: Connection,
-    generation: Option<u64>,
-    rx: u64,
-    tx: u64,
+    pid: u32,
+    protocol: &'static str,
+    local: String,
+    remote: String,
+    state: String,
+    bytes: Option<[u64; 2]>,
 }
 
-fn socket(row: &str, header: &[&str]) -> Option<Socket> {
-    let fields: Vec<_> = row.split_whitespace().collect();
-    let proto = *fields.first()?;
-    let tcp = match proto {
-        "tcp4" | "tcp6" | "tcp46" => true,
-        "udp4" | "udp6" | "udp46" => false,
-        _ => return None,
-    };
-    let v6 = proto.ends_with('6');
-    let local = endpoint(fields.get(3)?, v6)?;
-    let remote = endpoint(fields.get(4)?, v6)?;
-    let state = if tcp {
-        *fields.get(5)?
-    } else if fields[4] == "*.*" {
-        "UNCONN"
-    } else {
-        "ESTABLISHED"
-    };
-    let bytes = if tcp { 6 } else { 5 };
-    // New macOS prints "process name:pid", older releases separate pid/epid.
-    // Count from the right to avoid parsing any part of a name as a PID.
-    let column = |key| {
-        header
-            .iter()
-            .rev()
-            .position(|&h| h == key)
-            .and_then(|i| fields.iter().rev().nth(i).copied())
-    };
-    let pid = column("pid")
-        .or_else(|| column("process:pid")?.rsplit_once(':').map(|(_, p)| p))
-        .and_then(|p| p.parse::<u32>().ok())
-        .filter(|&p| p > 0 && p <= i32::MAX as u32);
-    let generation = column("gencnt")
-        .and_then(|v| u64::from_str_radix(v, 16).ok())
-        .filter(|&n| n != 0);
-    let connection = Connection {
-        protocol: if tcp { "TCP" } else { "UDP" }.into(),
-        local,
-        remote,
-        state: state.into(),
-        pid,
-        ..Connection::default()
-    };
-    Some(Socket {
-        connection,
-        generation,
-        rx: fields.get(bytes)?.parse().ok()?,
-        tx: fields.get(bytes + 1)?.parse().ok()?,
-    })
+const COLUMNS: &str = ",state,bytes_in,bytes_out,";
+
+/// A "name.pid" row, then one row per socket of that process. Count columns from the right:
+/// a process name may contain commas. Returns the sockets and whether every row was understood.
+fn sockets(out: &str) -> Option<(Vec<Socket>, bool)> {
+    let mut lines = out.lines();
+    if lines.next()? != COLUMNS {
+        return None;
+    }
+    let (mut all, mut complete, mut owner) = (vec![], true, None);
+    for line in lines {
+        let mut fields = line.strip_suffix(',').unwrap_or(line).rsplitn(4, ',');
+        let [tx, rx, state, name] = std::array::from_fn(|_| fields.next().unwrap_or(""));
+        let kind = name.split_once(' ').filter(|(kind, addresses)| {
+            addresses.contains("<->")
+                && matches!(*kind, "tcp4" | "tcp6" | "udp4" | "udp6" | "quic4" | "quic6")
+        });
+        let Some((kind, addresses)) = kind else {
+            owner = name
+                .rsplit_once('.')
+                .and_then(|(_, pid)| pid.parse::<u32>().ok());
+            complete &= owner.is_some();
+            continue;
+        };
+        let parsed = (|| {
+            let v6 = kind.ends_with('6');
+            let (local, remote) = addresses.split_once("<->")?;
+            let state = match state {
+                "" if remote.starts_with('*') => "UNCONN".into(),
+                "" => "ESTABLISHED".into(),
+                state => upper(state),
+            };
+            Some(Socket {
+                pid: owner?,
+                // QUIC runs over UDP, and its UDP socket is not listed separately.
+                protocol: if kind.starts_with("tcp") {
+                    "TCP"
+                } else {
+                    "UDP"
+                },
+                local: endpoint(local, v6)?,
+                remote: endpoint(remote, v6)?,
+                state,
+                bytes: rx.parse().ok().zip(tx.parse().ok()).map(|(r, t)| [r, t]),
+            })
+        })();
+        match parsed {
+            Some(socket) => all.push(socket),
+            None => complete = false,
+        }
+    }
+    Some((all, complete))
+}
+
+/// CloseWait is CLOSE_WAIT elsewhere.
+fn upper(state: &str) -> String {
+    let mut out = String::new();
+    for c in state.chars() {
+        if c.is_ascii_uppercase() && !out.is_empty() {
+            out.push('_');
+        }
+        out.push(c.to_ascii_uppercase());
+    }
+    out.replace("RECEIVED", "RECV")
 }
 
 impl Network {
@@ -168,81 +182,82 @@ impl Network {
             "Per-interface packet totals only; no packets captured",
         );
 
-        let mut tables = 0;
-        let mut incomplete = false;
+        // Not netstat: macOS gives it an empty socket list when a program like this one starts it.
+        let listed = output(
+            "/usr/bin/nettop",
+            &["-L", "1", "-n", "-x", "-J", "state,bytes_in,bytes_out"],
+        )
+        .and_then(|out| sockets(&out).ok_or("nettop: unknown output format".into()));
+        let (found, complete) = match listed {
+            Ok(listed) => listed,
+            Err(e) => {
+                s.source("Sockets", "unavailable", e);
+                s.source("TCP rates", "unavailable", "No socket list");
+                return;
+            }
+        };
         let mut owners: HashMap<_, _> = s.processes.iter_mut().map(|p| (p.pid, p)).collect();
-        for protocol in ["tcp", "udp"] {
-            let Ok(out) = output("/usr/sbin/netstat", &["-anbvW", "-p", protocol]) else {
-                continue;
-            };
-            let Some(line) = out.lines().find(|l| l.starts_with("Proto")) else {
-                continue;
-            };
-            let header: Vec<_> = line.split_whitespace().collect();
-            if !header.windows(2).any(|w| w == ["rxbytes", "txbytes"]) {
+        // One process can hold several sockets with the same addresses, such as *:5353.
+        let mut merged: HashMap<Key, Socket> = HashMap::new();
+        for socket in found {
+            // Sockets that are not bound yet are not listeners.
+            if socket.state == "UNCONN" && socket.local.ends_with(":0") {
                 continue;
             }
-            tables += 1;
-            for row in out.lines().filter(|r| r.starts_with(protocol)) {
-                let Some(socket) = socket(row, &header) else {
-                    incomplete = true;
-                    continue;
-                };
-                let mut c = socket.connection;
-                // Darwin also lists UDP sockets before bind(). They are not listeners.
-                if c.state == "UNCONN" && c.local.ends_with(":0") {
-                    continue;
+            let key = (
+                socket.pid,
+                owners.get(&socket.pid).map_or(0, |p| p.start),
+                socket.protocol,
+                socket.local.clone(),
+                socket.remote.clone(),
+            );
+            if let Some(same) = merged.get_mut(&key) {
+                if let Some([rx, tx]) = socket.bytes {
+                    let [r, t] = same.bytes.unwrap_or_default();
+                    same.bytes = Some([r.saturating_add(rx), t.saturating_add(tx)]);
                 }
-                c.since = s.at;
-                let mut process = c.pid.and_then(|id| owners.get_mut(&id));
-                let owner = process.as_ref().map(|p| (p.pid, p.start));
-                if let Some(p) = process.as_ref() {
-                    c.app.clone_from(&p.name);
-                }
-                // A PID/address tuple can be reused. Only compare the same socket generation.
-                if let Some(id) = socket.generation {
-                    if let Some(prev) = old.sockets.get(&id).filter(|prev| prev.owner == owner) {
-                        c.since = prev.since;
-                        c.rx_bps = rate(socket.rx, prev.rx, elapsed);
-                        c.tx_bps = rate(socket.tx, prev.tx, elapsed);
-                        if let Some(p) = process.as_mut() {
-                            if let Some(rx) = c.rx_bps {
-                                p.rx_bps = Some(p.rx_bps.unwrap_or(0).saturating_add(rx));
-                            }
-                            if let Some(tx) = c.tx_bps {
-                                p.tx_bps = Some(p.tx_bps.unwrap_or(0).saturating_add(tx));
-                            }
-                        }
-                    }
-                    self.sockets.insert(
-                        id,
-                        Counters {
-                            owner,
-                            since: c.since,
-                            rx: socket.rx,
-                            tx: socket.tx,
-                        },
-                    );
-                }
-                s.connections.push(c);
+            } else {
+                merged.insert(key, socket);
             }
         }
-        let state = if tables == 0 {
-            "unavailable"
-        } else if tables < 2 || incomplete {
-            "partial"
-        } else {
-            "ok"
-        };
-        s.source("Sockets", state, format!("{tables}/2 netstat TCP/UDP tables; PID is last socket user, not necessarily sole owner"));
+        for (key, socket) in merged {
+            let prev = old.sockets.get(&key);
+            let since = prev.map_or(s.at, |prev| prev.0);
+            let before = prev.and_then(|prev| prev.1);
+            let [rx_bps, tx_bps] = [0, 1].map(|i| rate(socket.bytes?[i], before?[i], elapsed));
+            let mut app = String::new();
+            if let Some(p) = owners.get_mut(&socket.pid) {
+                app.clone_from(&p.name);
+                for (total, bps) in [(&mut p.rx_bps, rx_bps), (&mut p.tx_bps, tx_bps)] {
+                    if let Some(bps) = bps {
+                        *total = Some(total.unwrap_or(0).saturating_add(bps));
+                    }
+                }
+            }
+            self.sockets.insert(key, (since, socket.bytes));
+            s.connections.push(Connection {
+                protocol: socket.protocol.into(),
+                local: socket.local,
+                remote: socket.remote,
+                state: socket.state,
+                pid: Some(socket.pid),
+                app,
+                rx_bps,
+                tx_bps,
+                since,
+            });
+        }
+        s.connections
+            .sort_by(|a, b| (a.pid, &a.local, &a.remote).cmp(&(b.pid, &b.local, &b.remote)));
+        s.source(
+            "Sockets",
+            if complete { "ok" } else { "partial" },
+            "nettop; one owner per socket, closed connections (TIME_WAIT) not listed",
+        );
         s.source(
             "TCP rates",
-            if self.sockets.is_empty() {
-                "unavailable"
-            } else {
-                "partial"
-            },
-            "Only sockets with generation counters seen across samples; short flows missed",
+            "partial",
+            "nettop byte counters, UDP included; only sockets seen across samples, short flows missed",
         );
     }
 }
@@ -264,24 +279,64 @@ mod tests {
         assert_eq!(rate(100, 120, Some(2.)), None);
     }
     #[test]
-    fn numeric_netstat_old_and_new() {
-        let old = "Proto Recv-Q Send-Q Local Address Foreign Address (state) rxbytes txbytes rhiwat shiwat pid epid state options";
-        let udp = socket(
-            "udp4 0 0 *.5353 *.* 2 4 100 200 789 0 0080 0000",
-            &old.split_whitespace().collect::<Vec<_>>(),
-        )
-        .unwrap();
-        assert_eq!(udp.connection.pid, Some(789));
-        assert_eq!(udp.connection.state, "UNCONN");
-        assert_eq!(udp.connection.local, "0.0.0.0:5353");
-        assert_eq!(udp.generation, None);
-        let new = "Proto Recv-Q Send-Q Local Address Foreign Address (state) rxbytes txbytes rhiwat shiwat process:pid state options gencnt flags flags1 usecnt rtncnt fltrs";
-        let s = socket("tcp6 0 0 ::1.1337 2001:db8::1.443 ESTABLISHED 400 9999 1 2 Test App:987 010 0 000a 0 0 1 0 0", &new.split_whitespace().collect::<Vec<_>>()).unwrap();
-        assert_eq!(s.connection.remote, "[2001:db8::1]:443");
+    fn nettop_rows() {
+        let out = "\
+,state,bytes_in,bytes_out,
+odd, name.v2.987,,400,9999,
+tcp6 2001:db8::1.1337<->2001:db8::2.443,Established,400,9999,
+tcp6 fe80::1%en0.8021<->*.*,Listen,,,
+tcp4 10.0.0.1:50000<->10.0.0.2:443,CloseWait,1,2,
+adb.12,,0,99,
+udp4 *:5353<->*:*,,0,99,
+quic4 10.0.0.1:51698<->10.0.0.3:443,,5,6,
+";
+        let (all, complete) = sockets(out).unwrap();
+        assert!(complete);
+        let rows: Vec<_> = all
+            .iter()
+            .map(|s| (s.pid, s.protocol, &*s.local, &*s.remote, &*s.state, s.bytes))
+            .collect();
         assert_eq!(
-            (s.connection.pid, s.generation, s.rx, s.tx),
-            (Some(987), Some(10), 400, 9999)
+            rows,
+            [
+                (
+                    987,
+                    "TCP",
+                    "[2001:db8::1]:1337",
+                    "[2001:db8::2]:443",
+                    "ESTABLISHED",
+                    Some([400, 9999])
+                ),
+                (987, "TCP", "[fe80::1]:8021", "[::]:0", "LISTEN", None),
+                (
+                    987,
+                    "TCP",
+                    "10.0.0.1:50000",
+                    "10.0.0.2:443",
+                    "CLOSE_WAIT",
+                    Some([1, 2])
+                ),
+                (
+                    12,
+                    "UDP",
+                    "0.0.0.0:5353",
+                    "0.0.0.0:0",
+                    "UNCONN",
+                    Some([0, 99])
+                ),
+                (
+                    12,
+                    "UDP",
+                    "10.0.0.1:51698",
+                    "10.0.0.3:443",
+                    "ESTABLISHED",
+                    Some([5, 6])
+                ),
+            ]
         );
-        assert!(socket("tcp4 0 0 *.80", &[]).is_none());
+        assert!(!sockets(&out.replace("10.0.0.2:443", "oops")).unwrap().1);
+        assert!(sockets("time,state,").is_none() && sockets("").is_none());
+        assert_eq!(upper("SynReceived"), "SYN_RECV");
+        assert_eq!(upper("FinWait2"), "FIN_WAIT2");
     }
 }
