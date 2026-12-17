@@ -76,7 +76,7 @@ pub(super) const SENSES: [&str; 7] = [
 ];
 
 /// The desktop receives every key press first, so it always holds the keyboard and mouse.
-const DESKTOPS: [&str; 10] = [
+const DESKTOPS: [&str; 12] = [
     "Hyprland",
     "sway",
     "niri",
@@ -87,6 +87,9 @@ const DESKTOPS: [&str; 10] = [
     "cosmic-comp",
     "Xorg",
     "systemd-logind",
+    // Parts of macOS that handle shortcuts and accessibility.
+    "universalaccessd",
+    "ViewBridgeAuxiliary",
 ];
 
 pub(super) fn calm(resource: &str, app: &str) -> bool {

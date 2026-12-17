@@ -34,7 +34,7 @@ overtop          # the dashboard
 overtop daemon   # keep recording while the dashboard is closed
 ```
 
-On Linux, `pw-dump` (PipeWire) and `jq` 1.6+ are needed to see microphone, camera and screen streams. The macOS version has not been tested on real hardware yet. The terminal needs at least 80 × 24.
+On Linux, `pw-dump` (PipeWire) and `jq` 1.6+ are needed to see microphone, camera and screen streams. macOS does not show screenshots, and needs an admin account to show screen and system audio use. The terminal needs at least 80 × 24.
 
 ## Keys
 

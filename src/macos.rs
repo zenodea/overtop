@@ -3,6 +3,7 @@ use crate::model::*;
 use std::{collections::HashMap, process::Command, time::Instant};
 
 mod hardware;
+mod indicators;
 mod network;
 mod privacy;
 mod processes;
@@ -21,6 +22,8 @@ pub struct Collector {
     network: network::Network,
     system: system::System,
     sensors: sensors::Sensors,
+    clipboard: privacy::Clipboard,
+    indicators: indicators::Indicators,
     last: Option<Instant>,
 }
 
@@ -35,7 +38,9 @@ impl Collector {
         hardware::sample(s, &mut self.cpu, &mut self.drives, elapsed);
         s.hardware.sensors = self.sensors.sample();
         self.network.sample(s, cfg, elapsed);
-        privacy::sample(s, cfg.privacy);
+        let uses = self.indicators.sample(cfg.privacy);
+        privacy::sample(s, cfg.privacy, uses);
+        self.clipboard.sample(s, cfg.privacy, events);
         self.system.sample(s, cfg, events);
     }
 }
