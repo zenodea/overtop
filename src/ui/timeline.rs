@@ -247,12 +247,14 @@ impl App {
         t.readings.extend(newest);
         t.follow(at, latest, live);
         t.load(self.saved.as_ref(), w.saturating_sub(GUTTER));
-        while let Some(found) = t.feed.as_ref().and_then(|f| f.try_recv().ok()) {
-            match found {
-                Found::Sample(at, r) => {
+        while let Some(feed) = &t.feed {
+            match feed.try_recv() {
+                Ok(Found::Sample(at, r)) => {
                     t.readings.insert(at, r);
                 }
-                Found::Marks(marks) => t.marks.extend(marks),
+                Ok(Found::Marks(marks)) => t.marks.extend(marks),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => t.feed = None,
             }
         }
     }
@@ -284,7 +286,14 @@ impl Timeline {
         self.end = at + SPANS[span].0 / 2;
     }
 
-    /// Read what is missing on another thread, coarse first, so that the keys never wait.
+    /// Seconds in one of `n` equal steps, and the number of the first step on the strip. Steps
+    /// are counted from a fixed point, so a reading never wanders from one to the next.
+    fn steps(&self, n: usize) -> (f64, i64) {
+        let each = SPANS[self.span].0 as f64 / n.max(1) as f64;
+        (each, (self.end as f64 / each).floor() as i64 + 1 - n as i64)
+    }
+
+    /// Read what is missing on another thread, newest first, so that the keys never wait.
     fn load(&mut self, saved: Option<&PathBuf>, cols: usize) {
         let span = SPANS[self.span].0;
         // A window that follows the present asks again only now and then.
@@ -293,36 +302,29 @@ impl Timeline {
             return;
         };
         self.asked = ask;
-        let from = self.end - span;
-        let width = (span / cols.max(1) as i64).max(1);
-        let mut missing = vec![];
-        let mut stride = 64;
-        while stride > 0 {
-            for i in (0..=cols).step_by(stride) {
-                if stride == 64 || i % (2 * stride) != 0 {
-                    let lo = from + i as i64 * span / cols.max(1) as i64;
-                    if self.readings.range(lo..lo + width).next().is_none() {
-                        missing.push((lo, lo + width - 1));
-                    }
-                }
-            }
-            stride /= 2;
-        }
+        let (each, first) = self.steps(cols);
+        let start = |i: i64| (i as f64 * each).ceil() as i64;
+        let missing: Vec<_> = (first - 1..first + cols as i64)
+            .rev()
+            .map(|i| (start(i), start(i + 1) - 1))
+            .filter(|&(lo, hi)| lo <= hi && self.readings.range(lo..=hi).next().is_none())
+            .collect();
         let (send, feed) = mpsc::channel();
         self.feed = Some(feed);
-        let (path, end) = (path.clone(), self.end);
-        // It stops by itself as soon as nobody listens any more.
+        let (path, from, end) = (path.clone(), self.end - span, self.end);
+        // It stops by itself as soon as nobody listens any more. One bad sample is only skipped.
         thread::spawn(move || -> Option<()> {
             let db = Store::open(&path, false).ok()?;
             for kind in ["privacy", "detection"] {
-                let events = db.events(from, end, kind, "", 4000).ok()?;
+                let events = db.events(from, end, kind, "", 4000).unwrap_or_default();
                 let marks = events.iter().filter_map(mark).collect();
                 send.send(Found::Marks(marks)).ok()?;
             }
             for (lo, hi) in missing {
-                if let Some(at) = db.sample_time(lo, hi, false).ok()? {
-                    let s = db.series(at, at, 1).ok()?.pop()?;
-                    send.send(Found::Sample(at, reading(&s))).ok()?;
+                let at = db.sample_time(lo, hi, false).ok().flatten();
+                let found = at.and_then(|at| db.series(at, at, 1).ok()?.pop());
+                if let Some(s) = found {
+                    send.send(Found::Sample(s.at, reading(&s))).ok()?;
                 }
             }
             Some(())
@@ -330,22 +332,23 @@ impl Timeline {
     }
 
     /// The peak of a stretch of time, or the line between its neighbours. None if nobody was
-    /// watching: older samples are kept further apart.
-    fn value(&self, lo: i64, hi: i64, latest: i64, of: fn(&Reading) -> f64) -> Option<f64> {
+    /// watching: then they are further apart than samples are kept, or than two columns, as
+    /// only one sample is read for each.
+    fn value(
+        &self,
+        (lo, hi): (i64, i64),
+        column: f64,
+        latest: i64,
+        of: fn(&Reading) -> f64,
+    ) -> Option<f64> {
         let peak = self.readings.range(lo..hi.max(lo + 1)).map(|r| of(r.1));
         if let Some(v) = peak.reduce(f64::max) {
             return Some(v);
         }
         let (a, v) = self.readings.range(..lo).next_back()?;
         let (b, z) = self.readings.range(lo..).next()?;
-        let old = latest - lo;
-        let apart = if old < 86400 {
-            45
-        } else if old < 7 * 86400 {
-            150
-        } else {
-            2000
-        };
+        let kept = if latest - lo < 7 * 86400 { 150 } else { 2000 };
+        let apart = kept.max((2. * column).ceil() as i64);
         let part = (lo - a) as f64 / (b - a) as f64;
         (b - a <= apart).then(|| of(v) + (of(z) - of(v)) * part)
     }
@@ -376,10 +379,12 @@ impl Timeline {
         c.put(2, y + 1, "CPU", p.muted);
         c.put(2, rail + 1, "Net", p.muted);
 
-        let dots = 2 * n as i64;
+        let (each, first) = self.steps(2 * n);
         let at = |i: usize, of| {
-            let t = |i: usize| from + i as i64 * span / dots;
-            self.value(t(i), t(i + 1), latest, of).unwrap_or(0.)
+            let start = |i: i64| (i as f64 * each).ceil() as i64;
+            let i = first + i as i64;
+            let v = self.value((start(i), start(i + 1)), 2. * each, latest, of);
+            v.map_or(0., |v: f64| v.max(1e-3)) // nothing sent is a thin line, not a hole
         };
         let seen = || self.readings.range(from..=self.end).map(|r| r.1);
         let cpu = seen().map(|r| r.0).fold(20., f64::max);
@@ -589,8 +594,51 @@ mod tests {
             asked: (0, 0, 0),
             rail: Cell::default(),
         };
-        let cpu = |lo| t.value(lo, lo + 1, 1_500, |r| r.0);
+        let cpu = |lo| t.value((lo, lo + 1), 2., 1_500, |r| r.0);
         assert_eq!(cpu(1_005), Some(15.));
         assert_eq!((cpu(1_200), cpu(900)), (None, None));
+    }
+
+    #[test]
+    fn recorded_time_has_no_holes_at_any_zoom_or_moment() {
+        let (mut a, dir) = app("holes", &[], &[100_000]);
+        let mut db = Store::open(&dir.join("db"), true).unwrap();
+        for at in (86_000..100_000).step_by(10) {
+            let mut s = update(at).snapshot;
+            s.hardware.cpu = Some(if at % 70 == 0 { 60. } else { 4. });
+            db.save(&s, &[], &Settings::default()).unwrap();
+        }
+        a.update.snapshot.hardware.cpu = Some(4.);
+        a.frames[0].hardware.cpu = Some(4.);
+        a.handle(Char('t')).unwrap();
+        for (w, h) in [(80, 24), (151, 42), (230, 60)] {
+            for (span, (secs, name)) in SPANS.iter().enumerate().take(5) {
+                a.timeline.as_mut().unwrap().span = span;
+                for later in 1..4 {
+                    let mut next = update(a.latest() + 1);
+                    next.snapshot.hardware.cpu = Some(4.);
+                    a.accept(next);
+                    for _ in 0..2 {
+                        a.view.tick += 1.;
+                        a.render(w, h);
+                    }
+                    while a.timeline.as_ref().unwrap().feed.is_some() {
+                        thread::sleep(std::time::Duration::from_millis(2));
+                        a.render(w, h);
+                    }
+                    let text = a.render(w, h).plain();
+                    let t = a.timeline.as_ref().unwrap();
+                    let (x, n, top, tall) = t.rail.get();
+                    let first = (86_100 - (t.end - secs)).max(0) * n as i64 / secs + 2;
+                    for y in [top + tall / 2 - 1, top + tall / 2 + 1] {
+                        let line: Vec<_> = text.lines().nth(y).unwrap().chars().collect();
+                        let seen = &line[x + first as usize..x + n - 1];
+                        let full = seen.iter().all(|c| *c != ' ');
+                        assert!(full, "{w}x{h} {} +{later}\n{text}", name);
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
