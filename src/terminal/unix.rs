@@ -112,7 +112,7 @@ pub(super) extern "C" fn leave() {
         && session.is_some()
     {
         let _ =
-            super::output("\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l");
+            super::output("\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?7h\x1b[?25h\x1b[?1049l");
         *session = None;
     }
 }

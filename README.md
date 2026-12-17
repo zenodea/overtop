@@ -46,7 +46,7 @@ On Linux, `pw-dump` (PipeWire) and `jq` 1.6+ are needed to see microphone, camer
 | `s` | Next table or section |
 | A lit letter | Sort by that column, again to reverse |
 | `/` | Filter |
-| `t` | Timeline: `h` `l` step, `b` `w` jump, `+` `-` zoom |
+| `t` | Timeline: `h` `l` next red or privacy moment, `←` `→` seconds, `+` `-` zoom, or drag it |
 | `a` / `,` | History and settings |
 | `?` | All keys |
 

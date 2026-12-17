@@ -32,6 +32,23 @@ pub fn pack(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Only the first `n` bytes. Enough compressed data for them will do, the rest may be missing.
+pub fn start(bytes: &[u8], n: usize) -> Vec<u8> {
+    let src = bytes.get(4..).unwrap_or_default();
+    let mut out = vec![0; n];
+    let mut size = n as c_ulong;
+    // It reports an output that is too small, but fills it first.
+    unsafe {
+        uncompress(
+            out.as_mut_ptr(),
+            &mut size,
+            src.as_ptr(),
+            src.len() as c_ulong,
+        )
+    };
+    out
+}
+
 pub fn unpack(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let err = "invalid compressed snapshot";
     let (prefix, src) = bytes.split_first_chunk::<4>().ok_or(err)?;

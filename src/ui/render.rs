@@ -333,11 +333,14 @@ impl View {
             ("c", "what can be seen"),
             ("click", "tab, row or heading"),
         ];
-        const TIME: [(&str, &str); 5] = [
+        const TIME: [(&str, &str); 8] = [
             ("a", "all that happened"),
             ("space", "freeze, back to live"),
             ("t", "timeline"),
-            ("h l b w", "step, jump on it"),
+            ("h l", "red or privacy"),
+            ("← →", "by seconds"),
+            ("p n", "privacy only"),
+            ("b w", "by a tenth"),
             (":", "jump to a time"),
         ];
         const ACT: [(&str, &str); 4] = [
@@ -371,6 +374,9 @@ impl View {
 
 impl App {
     pub(super) fn render(&mut self, w: usize, h: usize) -> Canvas {
+        if let Err(e) = self.arrive() {
+            self.message = e;
+        }
         let mut c = Canvas::new(w, h);
         self.view.moving.set(false);
         self.view.row_hits.borrow_mut().clear();
@@ -427,7 +433,7 @@ impl App {
                 && let Some(timeline) = self.timeline.as_ref().or(self.folding.as_ref())
             {
                 c.floor = h - 2;
-                let past = (self.mode != Mode::Live).then_some(self.update.snapshot.at);
+                let past = self.mode != Mode::Live;
                 let latest = self.pending.as_ref().unwrap_or(&self.update).snapshot.at;
                 let area = (h - 1 - strip, tall - 1);
                 timeline.draw(&self.view, &mut c, area, past, latest);
@@ -524,19 +530,17 @@ impl App {
         }
         let mut keys = vec![];
         if self.timeline.is_some() {
-            keys.extend([
-                ("h l", "step"),
-                ("b w", "jump"),
-                ("+ -", "zoom"),
-                ("0", "oldest"),
-            ]);
+            keys.extend([("h l", "red, privacy"), ("← →", "seconds"), ("+ -", "zoom")]);
             if self.mode != Mode::Live {
                 keys.push(("space", "live"));
             }
             keys.extend([
-                ("j k", "move"),
                 ("esc", "close"),
                 ("?", "keys"),
+                ("p n", "privacy only"),
+                ("b w", "jump"),
+                ("0", "oldest"),
+                ("j k", "rows"),
                 ("q", "quit"),
             ]);
             self.view.keys_bar(c, &keys, p.muted);

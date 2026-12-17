@@ -19,9 +19,13 @@ pub enum Key {
     Enter,
     Backspace,
     Ctrl(char),
-    ScrollUp,
-    ScrollDown,
+    // The mouse, always with the column and row it is on.
+    ScrollUp(usize, usize),
+    ScrollDown(usize, usize),
+    ScrollLeft(usize, usize),
+    ScrollRight(usize, usize),
     Click(usize, usize),
+    Drag(usize, usize),
 }
 
 #[derive(Default)]
@@ -165,15 +169,20 @@ fn sequence(seq: &[u8]) -> Option<Key> {
         b"5~" => PageUp,
         b"6~" => PageDown,
         b"Z" => BackTab,
-        [b'<', b'0', b';', coords @ .., b'M'] => {
-            let (x, y) = std::str::from_utf8(coords).ok()?.split_once(';')?;
-            Click(
-                x.parse::<usize>().ok()?.checked_sub(1)?,
-                y.parse::<usize>().ok()?.checked_sub(1)?,
-            )
+        [b'<', mouse @ .., b'M'] => {
+            let mut parts = std::str::from_utf8(mouse).ok()?.split(';');
+            let what = match parts.next()? {
+                "0" => Click,
+                "32" => Drag,
+                "64" => ScrollUp,
+                "65" => ScrollDown,
+                "66" => ScrollLeft,
+                "67" => ScrollRight,
+                _ => return None,
+            };
+            let mut place = || parts.next()?.parse::<usize>().ok()?.checked_sub(1);
+            what(place()?, place()?)
         }
-        [b'<', b'6', b'4', b';', .., b'M'] => ScrollUp,
-        [b'<', b'6', b'5', b';', .., b'M'] => ScrollDown,
         _ => return None,
     })
 }
@@ -230,10 +239,13 @@ mod tests {
             .bytes
             .extend_from_slice(b"\x1b[<0;1;1M\x1b[<65;2;1M\x1b[200~q\r\x1b[20");
         assert_eq!(input.next(), Some(Click(0, 0)));
-        assert_eq!(input.next(), Some(ScrollDown));
+        assert_eq!(input.next(), Some(ScrollDown(1, 0)));
         assert_eq!(input.next(), None);
-        input.bytes.extend_from_slice(b"1~\x1b[<64;2;1M");
-        assert_eq!(input.next(), Some(ScrollUp));
+        input
+            .bytes
+            .extend_from_slice(b"1~\x1b[<64;2;1M\x1b[<32;3;1M\x1b[<35;3;1M");
+        assert_eq!(input.next(), Some(ScrollUp(1, 0)));
+        assert_eq!(input.next(), Some(Drag(2, 0)));
         input
             .bytes
             .extend_from_slice(b"\x1b[<0;12;6m\x1b[<0;0;1M\x1b[<0;45;7M");

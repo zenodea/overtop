@@ -385,6 +385,9 @@ impl App {
         }
         self.view.settle_in();
         self.reopen();
+        if let Some(timeline) = &mut self.timeline {
+            timeline.rest_at(at);
+        }
         Ok(())
     }
     fn back_live(&mut self) {
@@ -392,6 +395,9 @@ impl App {
             self.replace(latest);
         }
         self.mode = Mode::Live;
+        if let Some(timeline) = &mut self.timeline {
+            timeline.rest_at(self.update.snapshot.at);
+        }
         self.archive.clear();
         self.view.shown = None;
         self.view.settle_in();
@@ -649,6 +655,9 @@ impl App {
         if key == Ctrl('c') {
             return Ok(true);
         }
+        if matches!(key, Drag(..)) && !self.scrubbing() {
+            return Ok(false);
+        }
         self.message.clear();
         self.ready = None;
         if matches!(self.prompt, Some(Prompt::Column)) {
@@ -700,6 +709,7 @@ impl App {
         if self.prompt.is_none() && !self.help && self.timeline_key(key)? {
             return Ok(false);
         }
+        self.arrive()?; // all other keys are about the page, so it must have caught up
         if let Some(d) = &mut self.dialog {
             match key {
                 Esc | Enter | Char('i') => {
@@ -817,8 +827,8 @@ impl App {
             Right | Char('l') if self.view.listed() => self.open(),
             Right | Char('l') if self.page <= NETWORK => self.inspect()?,
             Right | Char('l') => self.across(1, false),
-            Up | Char('k') | ScrollUp => self.down(-1),
-            Down | Char('j') | ScrollDown => self.down(1),
+            Up | Char('k') | ScrollUp(..) => self.down(-1),
+            Down | Char('j') | ScrollDown(..) => self.down(1),
             Ctrl('d') => self.step_rows(half),
             Ctrl('u') => self.step_rows(-half),
             PageDown | Ctrl('f') => self.step_rows(2 * half),

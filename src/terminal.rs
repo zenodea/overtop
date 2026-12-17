@@ -372,7 +372,7 @@ impl Terminal {
             color: false,
             theme: None,
         };
-        output("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?2004h")?;
+        output("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[?2004h")?;
         Ok(term)
     }
 

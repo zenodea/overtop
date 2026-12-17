@@ -233,6 +233,48 @@ impl Store {
         Ok(out)
     }
 
+    /// The closest event of a kind, at a time or on one side of it, that `keep` accepts.
+    pub(crate) fn event_beside(
+        &self,
+        at: i64,
+        kind: &str,
+        forward: bool,
+        keep: impl Fn(&Event) -> bool,
+    ) -> Result<Option<Event>, String> {
+        let sql = if forward {
+            "SELECT data FROM events WHERE kind=? AND at >= ? ORDER BY at"
+        } else {
+            "SELECT data FROM events WHERE kind=? AND at <= ? ORDER BY at DESC"
+        };
+        let mut rows = self.db.query(sql, &[Text(kind), Int(at)])?;
+        while let Some(bytes) = rows.next_blob()? {
+            let e = Event::decode(bytes).ok_or("invalid event record")?;
+            if keep(&e) {
+                return Ok(Some(e));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The processor load of every sample in a range, oldest first. Time and load are the first
+    /// things in a snapshot, so this reads a whole day faster than a few complete samples.
+    pub(crate) fn loads(&self, since: i64, until: i64) -> Result<Vec<(i64, f64)>, String> {
+        let mut rows = self.db.query(
+            "SELECT substr(data,1,1024) FROM snapshots WHERE at BETWEEN ? AND ? ORDER BY at",
+            &[Int(since), Int(until)],
+        )?;
+        let mut out = Vec::new();
+        while let Some(bytes) = rows.next_blob()? {
+            let first = compression::start(bytes, 21);
+            let load = first.strip_prefix(b"OVL1").and_then(|mut rest| {
+                let at = i64::read(&mut rest)?;
+                Some((at, Option::<f64>::read(&mut rest)?.unwrap_or(0.)))
+            });
+            out.extend(load); // one bad sample is only skipped
+        }
+        Ok(out)
+    }
+
     /// Seek one end of a time range by primary key, without loading snapshot data.
     pub(crate) fn sample_time(
         &self,
