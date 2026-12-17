@@ -447,11 +447,8 @@ impl View {
                     p.muted
                 },
             );
-            let old = if c.born == BEFORE {
-                format!("{}+", span(self.watched()))
-            } else {
-                span(self.now - c.born)
-            };
+            let (old, least) = self.age(c);
+            let old = format!("{}{}", span(old), if least { "+" } else { "" });
             b.right(age, y, &old, p.muted);
             if trend {
                 self.trend(b, (tr - 10, y, 10), &c.trend, 2048., p.rx);

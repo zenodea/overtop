@@ -216,7 +216,7 @@ impl View {
             let o = match by {
                 'm' => r.cmp(q),
                 'S' => c.state.cmp(&d.state),
-                'e' => c.born.total_cmp(&d.born),
+                'e' => self.age(d).0.total_cmp(&self.age(c).0),
                 'R' => d.rx.cmp(&c.rx),
                 'T' => d.tx.cmp(&c.tx),
                 _ => home(a, r).cmp(&home(b, q)),

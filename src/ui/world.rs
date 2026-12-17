@@ -41,6 +41,7 @@ pub(super) struct Conn {
     pub moved: [f64; 2], // bytes down and up since first seen
     pub trend: Series,
     pub born: f64,
+    pub since: i64, // first seen by whoever recorded it, which may be long before this session
     pub gone: Option<f64>,
 }
 
@@ -167,6 +168,8 @@ pub(super) struct World {
     pub now: f64,
     /// A replayed moment does not move, so its graphs end at the last reading.
     pub still: bool,
+    /// When this session began to watch. Samples from before it are further apart.
+    pub began: f64,
     pub snap: Snapshot,
     pub samples: usize,
     pub load: [Series; 5], // cpu, ram, gpu, down, up
@@ -188,24 +191,25 @@ pub(super) struct World {
 
 impl World {
     /// Show a saved moment with the history that led to it, oldest sample first.
-    pub fn replay(samples: &[&Snapshot], events: &[Event]) -> Self {
+    /// The last of them is put at `now` on the clock.
+    pub fn replay(samples: &[&Snapshot], events: &[Event], now: f64) -> Self {
         let mut world = Self::default();
         let end = samples.last().map_or(0, |s| s.at);
         for s in samples {
-            world.now = (s.at - end) as f64;
+            world.now = now + (s.at - end) as f64;
             // Newest first, so what had happened by then is the rest of the list.
             let past = events.partition_point(|e| e.at > s.at);
             world.ingest((*s).clone(), &events[past..]);
         }
-        world.still = true;
+        world.began = now;
         world
     }
     /// How far behind graphs run, so the next reading is already known when they reach it.
     pub fn lag(&self, series: &Series) -> f64 {
-        let every = series
-            .front()
+        let i = series.partition_point(|v| v.0 < self.began);
+        let every = (series.get(i))
             .zip(series.back())
-            .map_or(0., |(a, z)| (z.0 - a.0) / series.len() as f64);
+            .map_or(0., |(a, z)| (z.0 - a.0) / (series.len() - i) as f64);
         match every {
             _ if self.still => 0.,
             0.8.. => every + 0.25,
@@ -225,6 +229,18 @@ impl World {
             Some(_) => "none seen",
             None => "not checked",
         }
+    }
+    /// How old a connection is, and whether that is only the least it can be.
+    pub fn age(&self, c: &Conn) -> (f64, bool) {
+        if c.born > BEFORE {
+            return (self.now - c.born, false);
+        }
+        let known = if c.since > 0 {
+            (self.snap.at - c.since) as f64
+        } else {
+            0.
+        };
+        (known.max(self.watched()), true)
     }
     /// Seconds since the first sample.
     pub fn watched(&self) -> f64 {
@@ -447,8 +463,10 @@ impl World {
                     moved: [0.; 2],
                     trend: Series::new(),
                     born,
+                    since: c.since,
                     gone: None,
                 });
+            e.since = e.since.min(c.since);
             e.sockets += 1;
             e.rx += c.rx_bps.unwrap_or(0);
             e.tx += c.tx_bps.unwrap_or(0);
@@ -496,11 +514,7 @@ impl World {
     }
 
     pub fn pulse_in(&mut self, v: [f64; 3]) {
-        if !std::mem::replace(&mut self.fast, true) {
-            for i in [0, 3, 4] {
-                self.load[i].clear();
-            }
-        }
+        self.fast = true;
         for (i, v) in [0, 3, 4].into_iter().zip(v) {
             push(&mut self.load[i], self.now, v);
         }

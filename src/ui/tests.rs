@@ -857,3 +857,45 @@ fn nothing_shines_through_the_details() {
     settled(&mut a, 150, 42); // the same rows do glow where they can be seen
     assert!(glows(&mut a));
 }
+
+#[test]
+fn it_opens_with_what_was_recorded_before() {
+    let dir = std::env::temp_dir().join(format!("overtop-remember-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (path, at) = (dir.join("db"), now());
+    let mut db = Store::open(&path, true).unwrap();
+    let link = |s: &mut Snapshot| {
+        s.connections.push(Connection {
+            pid: Some(200),
+            protocol: "TCP".into(),
+            remote: "192.0.2.1:443".into(),
+            state: "ESTABLISHED".into(),
+            since: at - 7300,
+            ..Default::default()
+        });
+    };
+    for ago in [
+        390, 380, 200, 190, 180, 170, 160, 150, 140, 130, 120, 110, 100, 90,
+    ]
+    .into_iter()
+    .chain((1..9).rev().map(|i| i * 10))
+    {
+        let mut s = sample(at - ago).snapshot;
+        link(&mut s);
+        db.save(&s, &[], &Settings::default()).unwrap();
+    }
+    let mut u = sample(at);
+    link(&mut u.snapshot);
+    let mut a = App::new(u, 50.);
+    a.saved = Some(path);
+    a.remember().unwrap();
+    assert_eq!(a.frames.len(), 21); // only up to the pause
+    assert!((a.view.watched() - 200.).abs() < 0.01);
+    assert_eq!(a.view.apps["Studio"].trend.len(), 21);
+    assert_eq!(a.view.load[0].back().unwrap().0, 50.);
+    assert!(a.view.lag(&a.view.load[0]) < 1.);
+    assert!(a.render(150, 42).plain().contains("2h 1m+"));
+    a.view.live.pulse_in([1., 2., 3.]); // the fast meter goes on where the samples end
+    assert_eq!(a.view.load[0].len(), 22);
+    std::fs::remove_dir_all(dir).unwrap();
+}

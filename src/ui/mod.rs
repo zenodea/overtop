@@ -159,6 +159,30 @@ impl App {
             exit_after_clear: false,
         }
     }
+    /// Begin with the minutes that were recorded just before, as if it had been open then.
+    fn remember(&mut self) -> Result<(), String> {
+        let Some(path) = self.saved.as_ref().filter(|p| p.is_file()) else {
+            return Ok(());
+        };
+        let current = self.update.snapshot.clone();
+        let old = Store::open(path, false)?.series(current.at - 400, current.at - 1, WINDOW)?;
+        self.frames.clear();
+        for s in old {
+            // A longer pause means that nobody was watching.
+            if self.frames.back().is_some_and(|b| s.at - b.at > GAP) {
+                self.frames.clear();
+            }
+            self.frames.push_back(s);
+        }
+        if self.frames.back().is_some_and(|b| current.at - b.at > GAP) {
+            self.frames.clear();
+        }
+        self.frames.push_back(current);
+        let story: Vec<_> = self.frames.iter().collect();
+        self.view.live = World::replay(&story, &self.update.events, self.view.tick);
+        self.view.settle_in();
+        Ok(())
+    }
     fn accept(&mut self, mut latest: Update) {
         self.error.clear();
         if !self.actions.is_empty() {
@@ -355,7 +379,10 @@ impl App {
         self.replace(next);
         let mut story: Vec<_> = self.history().collect();
         story.reverse();
-        self.view.shown = Some(World::replay(&story, &self.update.events));
+        self.view.shown = Some(World::replay(&story, &self.update.events, 0.));
+        if let Some(shown) = &mut self.view.shown {
+            shown.still = true;
+        }
         self.view.settle_in();
         self.reopen();
         Ok(())
@@ -910,6 +937,8 @@ fn parse_time(text: &str, now: i64) -> Result<i64, String> {
 
 /// Samples of saved history that lead up to a past moment.
 const WINDOW: usize = 32;
+/// Saved samples this many seconds apart still belong together.
+const GAP: i64 = 45;
 
 pub fn run() -> Result<(), String> {
     let mut terminal = Terminal::enter()
@@ -938,6 +967,7 @@ pub fn run() -> Result<(), String> {
                 None => {
                     let mut state = App::new(update, tick);
                     state.saved = Some(config::db_path());
+                    let _ = state.remember(); // without history it starts from here
                     app = Some(state);
                 }
             },
