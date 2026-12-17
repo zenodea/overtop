@@ -133,7 +133,8 @@ fn process(row: &str) -> Option<Process> {
         pid,
         ppid: ppid.parse().ok()?,
         user: user.into(),
-        state: state.into(),
+        // ps adds flags, such as TN for a paused process with a low priority. U waits for a disk.
+        state: state.get(..1)?.replace('U', "D"),
         start,
         cpu: cpu
             .parse::<f64>()
@@ -199,7 +200,7 @@ pub(super) fn sample(
     if s.processes.is_empty() {
         s.source("Processes", "unavailable", "No readable ps rows");
     } else {
-        s.source("Processes", "partial", "ps + libproc; CPU per core, numeric UID. Protected tasks may lack names, threads or I/O; no GPU");
+        s.source("Processes", "partial", "ps + libproc; CPU per core, numeric UID. Protected tasks may lack names, threads or I/O; no GPU per process");
     }
 }
 
@@ -214,6 +215,9 @@ mod tests {
             (p.cpu, p.ram, p.virtual_mem, p.nice),
             (Some(12.5), 16384, 2097152, -2)
         );
+        assert_eq!(p.state, "S");
+        let paused = process("71 1 501 TN 0 16 2048 5 Thu Jan  1 01:01:01 1970").unwrap();
+        assert_eq!(paused.state, "T");
         assert!(process("PID PPID UID").is_none());
         assert_eq!(
             (
