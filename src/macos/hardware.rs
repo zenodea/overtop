@@ -109,7 +109,54 @@ fn disk(out: &str) -> Option<(u64, u64)> {
     (used <= total).then_some((total, used))
 }
 
-pub(super) fn sample(s: &mut Snapshot, prev: &mut Vec<[u32; 4]>) {
+/// The number after "key"= in a line of ioreg output.
+fn number(line: &str, key: &str) -> Option<u64> {
+    let rest = line.split_once(&format!("\"{key}\"="))?.1;
+    let end = rest.find(|c: char| !c.is_ascii_digit());
+    rest[..end.unwrap_or(rest.len())].parse().ok()
+}
+
+/// The busiest graphics chip, in percent.
+fn gpu(out: &str) -> Option<f64> {
+    out.lines()
+        .filter_map(|line| number(line, "Device Utilization %"))
+        .max()
+        .map(|v| v.min(100) as f64)
+}
+
+/// Bytes read and written per whole device. Disk images are left out, because their traffic also
+/// reaches the disk that holds the file.
+fn drives(out: &str) -> HashMap<String, [u64; 2]> {
+    out.split("+-o IOBlockStorageDriver ")
+        .skip(1)
+        .filter(|driver| {
+            !driver.lines().any(|line| {
+                let line = line.to_lowercase();
+                line.contains("+-o") && (line.contains("udif") || line.contains("disk image"))
+            })
+        })
+        .filter_map(|driver| {
+            let id = driver.split_once(" id ")?.1.split(',').next()?;
+            let stats = driver.lines().find(|l| l.contains("\"Statistics\" ="))?;
+            let bytes = [
+                number(stats, "Bytes (Read)")?,
+                number(stats, "Bytes (Write)")?,
+            ];
+            Some((id.to_owned(), bytes))
+        })
+        .collect()
+}
+
+fn ioreg(class: &str, depth: &str) -> Result<String, String> {
+    output("/usr/sbin/ioreg", &["-r", "-c", class, "-d", depth, "-w0"])
+}
+
+pub(super) fn sample(
+    s: &mut Snapshot,
+    prev: &mut Vec<[u32; 4]>,
+    io: &mut HashMap<String, [u64; 2]>,
+    elapsed: Option<f64>,
+) {
     let h = &mut s.hardware;
     let host = unsafe { mach_host_self() };
     let new = ticks(host);
@@ -160,6 +207,18 @@ pub(super) fn sample(s: &mut Snapshot, prev: &mut Vec<[u32; 4]>) {
         h.disk_total = Some(total);
         h.disk_used = Some(used);
     }
+    h.gpu = ioreg("IOAccelerator", "1").ok().and_then(|out| gpu(&out));
+    let new =
+        ioreg("IOBlockStorageDriver", "2").map_or_else(|_| HashMap::new(), |out| drives(&out));
+    for (id, bytes) in &new {
+        let Some(old) = io.get(id) else { continue };
+        for (i, total) in [&mut h.read_bps, &mut h.write_bps].into_iter().enumerate() {
+            if let Some(bps) = rate(bytes[i], old[i], elapsed) {
+                *total = Some(total.unwrap_or(0).saturating_add(bps));
+            }
+        }
+    }
+    *io = new;
     let detail = if h.ram_total == 0 {
         "VM statistics unavailable"
     } else if prev.is_empty() {
@@ -168,8 +227,12 @@ pub(super) fn sample(s: &mut Snapshot, prev: &mut Vec<[u32; 4]>) {
         "Swap usage unavailable"
     } else if h.disk_total.is_none() {
         "Disk capacity unavailable"
+    } else if h.gpu.is_none() {
+        "GPU load unavailable"
+    } else if io.is_empty() {
+        "Whole-disk I/O unavailable"
     } else {
-        "Mach CPU/VM; df data volume. GPU, sensors and whole-disk I/O unavailable"
+        "Mach CPU/VM; df data volume; ioreg GPU load and disk I/O; SMC temperatures and fans where recognized"
     };
     s.source("Hardware", "partial", detail);
     for (name, key) in [
@@ -210,5 +273,26 @@ mod tests {
             Some((102400, 56320))
         );
         assert_eq!(disk("oops"), None);
+    }
+    #[test]
+    fn ioreg_gpu_and_drives() {
+        let stats =
+            r#""PerformanceStatistics" = {"Tiler Utilization %"=6,"Device Utilization %"=8}"#;
+        assert_eq!(gpu(stats), Some(8.));
+        assert_eq!(gpu("{}"), None);
+        let out = r#"
++-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x1, registered>
+  | {
+  |   "Statistics" = {"Operations (Write)"=9,"Bytes (Read)"=400,"Bytes (Write)"=28}
+  | }
+  +-o APPLE SSD Media  <class IOMedia, id 0x2, registered>
++-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x3, registered>
+  | {
+  |   "Statistics" = {"Bytes (Read)"=7,"Bytes (Write)"=0}
+  | }
+  +-o Apple UDIF read-only compressed (zlib) Media  <class IOMedia, id 0x4, registered>
+"#;
+        assert_eq!(drives(out), HashMap::from([("0x1".into(), [400, 28])]));
+        assert!(drives("").is_empty());
     }
 }

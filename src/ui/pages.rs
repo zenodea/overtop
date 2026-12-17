@@ -201,7 +201,7 @@ impl View {
         let temp = h
             .sensors
             .iter()
-            .find(|m| m.name.contains("Package"))
+            .find(|m| m.name.contains("Package") || m.name == "CPU · Hottest")
             .map_or("", |m| m.value.as_str());
         self.section(b, x, y, n, "System", temp);
         let part = |a: u64, b: u64| a as f64 / b.max(1) as f64;

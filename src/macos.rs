@@ -6,6 +6,7 @@ mod hardware;
 mod network;
 mod privacy;
 mod processes;
+mod sensors;
 mod system;
 #[path = "system/watch.rs"]
 mod watch;
@@ -16,8 +17,10 @@ pub(crate) use processes::identity;
 pub struct Collector {
     cpu: Vec<[u32; 4]>,
     io: HashMap<(u32, i64), [u64; 2]>,
+    drives: HashMap<String, [u64; 2]>,
     network: network::Network,
     system: system::System,
+    sensors: sensors::Sensors,
     last: Option<Instant>,
 }
 
@@ -29,7 +32,8 @@ impl Collector {
             .replace(now)
             .map(|last| (now - last).as_secs_f64());
         processes::sample(s, &mut self.io, elapsed);
-        hardware::sample(s, &mut self.cpu);
+        hardware::sample(s, &mut self.cpu, &mut self.drives, elapsed);
+        s.hardware.sensors = self.sensors.sample();
         self.network.sample(s, cfg, elapsed);
         privacy::sample(s, cfg.privacy);
         self.system.sample(s, cfg, events);

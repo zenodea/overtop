@@ -8,7 +8,7 @@ On Linux, `Input ×10` can be one compositor such as Hyprland holding ten differ
 
 | Area | Linux | macOS |
 | --- | --- | --- |
-| Process and hardware | `/proc`, sysfs, root disk capacity and whole-device rates. Process CPU uses one core = 100%. GPU depends on DRM/driver counters; shared clients and VRAM may be unavailable. | Mach, sysctl, libproc, `ps`, `df`; no GPU, sensor or whole-disk throughput reporting. |
+| Process and hardware | `/proc`, sysfs, root disk capacity and whole-device rates. Process CPU uses one core = 100%. GPU depends on DRM/driver counters; shared clients and VRAM may be unavailable. | Mach, sysctl, libproc, `ps`, `df`, and `ioreg` for total GPU load and whole-device rates without disk images; processor and graphics temperatures and fans from the hardware controller, checked on an M5 Max only. No GPU use per process. |
 | Audio and video | Active PipeWire graph links to recognizable microphone, desktop-audio, camera and screen sources; visible ALSA capture, V4L2 and input handles. | Core Audio input process status on supported versions; CoreMediaIO running video device where visible, not camera reader attribution. |
 | Coverage limits | No universal screenshot, direct compositor, X11 recording or clipboard-read audit. Wayland clipboard **format changes** only when supported; identical-format changes may be missed. | No general screen, screenshot, system-audio capture, direct input or clipboard monitor. |
 | Network | Local TCP/UDP socket tables, visible owners and TCP byte rates where available. Totals include interface traffic not attributable to a process. | Built-in `nettop` for sockets, owners and TCP/UDP byte rates, without connections in `TIME_WAIT`; `netstat` for interface totals. |
