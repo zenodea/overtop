@@ -212,6 +212,10 @@ fn service_path(path: &Path) -> Result<&str, String> {
 
 pub fn service() -> Result<String, String> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
+    service_for(&exe)
+}
+
+pub(crate) fn service_for(exe: &Path) -> Result<String, String> {
     let mut vars = Vec::new();
     if let Some(path) = overtop_home() {
         vars.push((
@@ -228,7 +232,7 @@ pub fn service() -> Result<String, String> {
             }
         }
     }
-    render_service(service_path(&exe)?, &vars, cfg!(target_os = "macos"))
+    render_service(service_path(exe)?, &vars, cfg!(target_os = "macos"))
 }
 
 fn render_service(exe: &str, vars: &[(&str, PathBuf)], mac: bool) -> Result<String, String> {

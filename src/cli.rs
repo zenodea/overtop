@@ -1,8 +1,9 @@
-//! Read-only queries. Validate the entire request before sampling or opening history.
+//! Read-only queries and explicit, separate user service operations.
 mod apps;
 mod args;
 mod human;
 mod report;
+mod service;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -36,6 +37,9 @@ Usage: overtop [COMMAND] [OPTIONS] [--json]
   history [--kind KIND]      privacy, network, process, system, log, detection, monitoring, action
   detections                 Recorded detection events
   config | service           Print configuration or user service definition; do not install
+  service status             Check the user service and its live sample
+  service restart            Restart an existing generated user service
+  service upgrade            Replace its installed binary with this build; restart or roll back
 
   --at EPOCH                 Latest stored sample at/before Unix seconds; range end for history
   --since 24h|EPOCH          Range start (s, m, h, d or Unix seconds). Also selects sample
@@ -56,6 +60,12 @@ pub fn error(message: &str) -> String {
 }
 
 pub fn run(args: &[String]) -> Result<String, String> {
+    if let [cmd, action] = args
+        && cmd == "service"
+        && matches!(action.as_str(), "restart" | "upgrade")
+    {
+        return service::change(action == "upgrade").map_err(|e| clean(&e));
+    }
     Query::parse(args, now())
         .and_then(|q| q.execute())
         .map_err(|e| clean(&e))
@@ -66,6 +76,7 @@ impl Query<'_> {
         let text = match self.command.as_str() {
             "config" => Some(config::template(&config::load()?)),
             "service" => Some(config::service()?),
+            "service status" => Some(service::status()?),
             "help" => Some(HELP.into()),
             _ => None,
         };
