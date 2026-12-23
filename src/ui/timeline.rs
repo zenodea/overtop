@@ -1,9 +1,6 @@
 //! A strip of time below the page. Moving along it moves everything above to that moment.
-use super::{
-    view::View,
-    world::{calm, physical},
-    *,
-};
+use super::{view::View, world::calm, *};
+use crate::store::GraphBucket;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -88,8 +85,7 @@ fn load(s: &Snapshot) -> (i64, f64) {
     (s.at, s.hardware.cpu.unwrap_or(0.))
 }
 fn traffic(s: &Snapshot) -> (i64, f64) {
-    let net = |up| total_net(s, up, physical).unwrap_or(0) as f64;
-    (s.at, net(false) + net(true))
+    (s.at, traffic_rate(s).unwrap_or(0.))
 }
 
 /// From this load on the graph is more red than yellow.
@@ -114,6 +110,22 @@ fn peaks(cpu: &Readings) -> Vec<Mark> {
     all.into_iter().map(name).collect()
 }
 
+#[derive(Default)]
+struct History {
+    cpu: Vec<(i64, f64)>,
+    buckets: Vec<GraphBucket>,
+}
+
+impl History {
+    fn read(db: &Store, since: i64, until: i64, latest: i64) -> Result<Self, String> {
+        Ok(Self {
+            cpu: db.loads(since, until)?,
+            // Recently replayed frames can omit peaks between snapshots too.
+            buckets: db.graph_buckets(since, latest)?,
+        })
+    }
+}
+
 enum Found {
     Traffic(i64, f64),
     Marks(Vec<Mark>),
@@ -122,18 +134,19 @@ enum Found {
 pub(super) struct Timeline {
     span: usize,
     end: i64,
-    head: i64,                                     // the cursor, which moves at once
-    goal: Option<i64>,                             // the sample the page still has to show for it
+    head: i64,                             // the cursor, which moves at once
+    goal: Option<i64>,                     // the sample the page still has to show for it
     drawn: Option<[f64; 3]>, // end, span and cursor as they are on screen, gliding after the real ones
     rest: bool,              // nothing glides
     tick: f64,               // when it was last drawn
     run: (usize, bool, f64), // steps in a row, which way, and when the last one was
     held: bool,              // by the mouse
     cpu: Readings,           // of every sample there is
-    past: Option<mpsc::Receiver<Vec<(i64, f64)>>>, // what was saved before this was opened
-    known: i64,              // up to here they come from saved samples, then from this session
+    past: Option<mpsc::Receiver<History>>, // what was saved before this was opened
+    buckets: BTreeMap<i64, GraphBucket>,
+    known: i64, // up to here they come from saved samples, then from this session
     peaks: Vec<Mark>,
-    net: Readings, // of one sample for each column, as it takes longer to read
+    net: Readings, // peaks plus one sample per column for older recordings
     marks: BTreeSet<Mark>,
     feed: Option<mpsc::Receiver<Found>>,
     asked: (usize, i64, usize), // what the feed was last asked for
@@ -218,8 +231,10 @@ impl App {
             let (send, past) = mpsc::channel();
             timeline.past = Some(past);
             let until = timeline.known - 1;
+            let latest = self.latest();
             thread::spawn(move || {
-                let loads = Store::open(&path, false).and_then(|db| db.loads(0, until));
+                let loads =
+                    Store::open(&path, false).and_then(|db| History::read(&db, 0, until, latest));
                 send.send(loads.unwrap_or_default())
             });
         }
@@ -424,10 +439,10 @@ impl App {
             // Samples that have left this session can only be shown if they were saved.
             let saved = self.saved.as_ref().filter(|_| t.known < old.at);
             if let Some(db) = saved.and_then(|path| Store::open(path, false).ok())
-                && let Ok(loads) = db.loads(t.known, old.at - 1)
+                && let Ok(loads) = History::read(&db, t.known, old.at - 1, latest)
             {
                 t.cpu.split_off(&t.known);
-                t.cpu.extend(loads);
+                t.add_history(loads);
                 t.known = old.at;
             }
             t.cpu.extend(self.frames.iter().map(load));
@@ -443,7 +458,7 @@ impl App {
         while let Some(feed) = &t.feed {
             match feed.try_recv() {
                 Ok(Found::Traffic(at, v)) => {
-                    t.net.insert(at, v);
+                    t.net.entry(at).or_insert(v);
                 }
                 Ok(Found::Marks(marks)) => t.marks.extend(marks),
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -470,6 +485,7 @@ impl Timeline {
             held: false,
             cpu: Readings::new(),
             past: None,
+            buckets: BTreeMap::new(),
             known: 0,
             peaks: vec![],
             net: Readings::new(),
@@ -497,9 +513,39 @@ impl Timeline {
                 found => found.ok(),
             }
         };
-        self.cpu.extend(loads.unwrap_or_default());
+        self.add_history(loads.unwrap_or_default());
         self.peaks = peaks(&self.cpu);
         self.past = None;
+    }
+
+    fn add_history(&mut self, history: History) {
+        self.cpu.extend(history.cpu);
+        for b in history.buckets {
+            for (series, stats) in [(&mut self.cpu, &b.cpu), (&mut self.net, &b.net)] {
+                if stats.count > 0 {
+                    series.insert(stats.peak_at, stats.max);
+                }
+            }
+            self.buckets.insert(b.at, b);
+        }
+    }
+
+    fn summary(&self) -> Option<String> {
+        let (_, b) = self.buckets.range(..=self.head).next_back()?;
+        if self.head > b.last || b.cpu.count.max(b.net.count) < 2 {
+            return None;
+        }
+        let mut text = String::from("min/mean/max");
+        if b.cpu.count > 0 {
+            let s = &b.cpu;
+            text += &format!("  CPU {:.0}/{:.0}/{:.0}%", s.min, s.mean, s.max);
+        }
+        if b.net.count > 0 {
+            let s = &b.net;
+            let rates = [s.min, s.mean, s.max].map(|v| bytes(v as u64));
+            text += &format!("  Net {}/s", rates.join("/"));
+        }
+        Some(text)
     }
 
     /// The page went somewhere by itself.
@@ -703,7 +749,14 @@ impl Timeline {
         } else {
             "live".into()
         };
-        v.section(c, 0, y, w, "Timeline", &format!("{name}   {note}"));
+        let mut title = String::from("Timeline");
+        if past
+            && let Some(summary) = self.summary()
+            && width(&summary) + width(&note) + 21 <= w
+        {
+            title += &format!("  {summary}");
+        }
+        v.section(c, 0, y, w, &title, &format!("{name}   {note}"));
         let half = (h - 3) / 2;
         let rail = y + 1 + half;
         self.rail.set((x, n, y + 1, 2 * half + 1));
@@ -935,6 +988,39 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(a.timeline.as_ref().unwrap().net.len() > 25);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn red_navigation_and_traffic_use_actual_peak_times_after_thinning() {
+        let (mut a, dir) = app("kept-peaks", &[], &[800_000]);
+        let mut db = Store::open(&dir.join("db"), true).unwrap();
+        for (at, cpu, net) in [
+            (900, 5., 100),
+            (962, 95., 200),
+            (964, 20., 9000),
+            (799_000, 3., 1),
+        ] {
+            let mut s = update(at).snapshot;
+            s.hardware.cpu = Some(cpu);
+            s.interfaces.push(Interface {
+                name: "test0".into(),
+                rx_bps: Some(net),
+                ..Default::default()
+            });
+            db.save(&s, &[], &Settings::default()).unwrap();
+        }
+        a.handle(Char('t')).unwrap();
+        a.handle(Char('h')).unwrap();
+        a.arrive().unwrap();
+        let t = a.timeline.as_ref().unwrap();
+        assert_eq!(t.head, 962);
+        assert_eq!(t.net.get(&964), Some(&9000.));
+        assert_eq!(a.update.snapshot.at, 900);
+        assert_eq!(a.update.snapshot.hardware.cpu, Some(5.));
+        let screen = rest(&mut a);
+        assert!(screen.contains("min/mean/max  CPU 5/40/95%"), "{screen}");
+        assert!(screen.contains("CPU 95%"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

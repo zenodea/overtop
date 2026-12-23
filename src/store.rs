@@ -2,6 +2,9 @@
 //! WAL readers see either the previous commit or the complete new observation.
 mod compression;
 mod db;
+mod graphs;
+
+pub(crate) use graphs::GraphBucket;
 
 use crate::codec::Value;
 use crate::model::{Event, ProcessMeta, Settings, Snapshot};
@@ -93,6 +96,10 @@ impl Store {
                 "PRAGMA journal_size_limit=4194304",
                 "CREATE TABLE IF NOT EXISTS snapshots(at INTEGER PRIMARY KEY, expires INTEGER NOT NULL, data BLOB NOT NULL)",
                 "CREATE INDEX IF NOT EXISTS expiry ON snapshots(expires)",
+                "CREATE TABLE IF NOT EXISTS graph_buckets(at INTEGER NOT NULL, span INTEGER NOT NULL, expires INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(at,span)) WITHOUT ROWID",
+                "CREATE INDEX IF NOT EXISTS graph_expiry ON graph_buckets(expires)",
+                // Age, budget and explicit clears also work when using an older writer.
+                "CREATE TRIGGER IF NOT EXISTS forget_graph AFTER DELETE ON snapshots BEGIN DELETE FROM graph_buckets WHERE at=OLD.at; END",
                 "CREATE TABLE IF NOT EXISTS events(at INTEGER NOT NULL, kind TEXT NOT NULL, level TEXT NOT NULL, data BLOB NOT NULL)",
                 "CREATE INDEX IF NOT EXISTS chronology ON events(at)",
                 "CREATE INDEX IF NOT EXISTS category ON events(kind,at)",
@@ -140,9 +147,6 @@ impl Store {
                     "privacy" | "detection" | "monitoring" | "action"
                 )
             });
-        if !sample && events.is_empty() {
-            return Ok(());
-        }
         let data = sample.then(|| compression::pack(&s.encode())).transpose()?;
         let since = at.saturating_sub((cfg.retention_days as i64).saturating_mul(DAY));
         self.db.transaction(|| {
@@ -167,6 +171,12 @@ impl Store {
                     &[Int(at), Int(expires), Blob(data)],
                 )?;
             }
+            let anchor = if sample {
+                at
+            } else {
+                self.last_sample.unwrap_or(at)
+            };
+            self.record_graph(s, anchor)?;
             for e in events {
                 let meta = e.process.as_ref().map(Value::encode);
                 self.db.exec(

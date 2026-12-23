@@ -29,6 +29,33 @@ macro_rules! record {
     }
 }
 
+pub(crate) use record;
+
+pub(crate) fn physical(card: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return card.starts_with("en");
+    }
+    std::path::Path::new(&format!("/sys/class/net/{card}/device")).exists()
+}
+
+/// What went through the real cards. A VPN or a bridge passes the same bytes on once more.
+pub(crate) fn total_net(s: &Snapshot, upload: bool, real: impl Fn(&str) -> bool) -> Option<u64> {
+    let any = s.interfaces.iter().any(|i| real(&i.name));
+    s.interfaces
+        .iter()
+        .filter(|i| !i.name.starts_with("lo") && (!any || real(&i.name)))
+        .filter_map(|i| if upload { i.tx_bps } else { i.rx_bps })
+        .reduce(u64::saturating_add)
+}
+
+pub(crate) fn traffic_rate(s: &Snapshot) -> Option<f64> {
+    [false, true]
+        .into_iter()
+        .filter_map(|up| total_net(s, up, physical))
+        .map(|v| v as f64)
+        .reduce(|a, b| a + b)
+}
+
 record!(Process {
     pid: u32, ppid: u32, start: i64, name: String, exe: String, user: String, state: String,
     cpu: Option<f64>, gpu: Option<f64>, ram: u64, virtual_mem: u64, vram: Option<u64>,

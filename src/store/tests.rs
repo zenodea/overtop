@@ -261,6 +261,123 @@ fn sampling_time_travel_and_cleanup() {
 }
 
 #[test]
+fn peaks_and_tick_weighted_means_survive_both_thinning_passes() {
+    let dir = Temp::new();
+    let mut db = dir.writer();
+    let cfg = Settings {
+        retention_days: 8,
+        ..Settings::default()
+    };
+    for (at, cpu, net) in [
+        (0, Some(5.), Some(200)),
+        (2, Some(95.), Some(10)), // no full snapshot
+        (4, None, None),
+        (6, Some(f64::NAN), Some(1000)),
+        (10, Some(20.), Some(150)),
+        (12, Some(0.), Some(40)),
+        (62, Some(55.), Some(100)),
+    ] {
+        let mut s = snapshot(at);
+        s.hardware.cpu = cpu;
+        s.interfaces.push(crate::model::Interface {
+            name: "test0".into(),
+            rx_bps: net.map(|n| n / 2),
+            tx_bps: net.map(|n| n / 2),
+            ..Default::default()
+        });
+        db.save(&s, &[], &cfg).unwrap();
+        db.save(&s, &[], &cfg).unwrap(); // duplicate tick
+    }
+    let recent = db.graph_buckets(0, 100).unwrap();
+    assert_eq!(recent.len(), 3);
+    let first = &recent[0];
+    assert_eq!(
+        (
+            first.cpu.count,
+            first.cpu.min,
+            first.cpu.mean,
+            first.cpu.max
+        ),
+        (2, 5., 50., 95.)
+    );
+    assert_eq!(
+        (first.net.count, first.net.min, first.net.max),
+        (3, 10., 1000.)
+    );
+    assert_eq!(db.snapshot(6).unwrap().unwrap().at, 0);
+    drop(db);
+    let mut db = dir.writer();
+    db.save(&snapshot(DAY + 100), &[], &cfg).unwrap();
+    let minutes = db.graph_buckets(0, 100).unwrap();
+    assert_eq!(minutes.len(), 2);
+    assert_eq!((minutes[0].cpu.count, minutes[0].cpu.mean), (4, 30.));
+    db.save(&snapshot(7 * DAY + 100), &[], &cfg).unwrap();
+    let quarters = db.graph_buckets(0, 100).unwrap();
+    assert_eq!(quarters.len(), 1);
+    let b = &quarters[0];
+    assert_eq!(
+        (b.cpu.count, b.cpu.min, b.cpu.max, b.cpu.mean, b.cpu.peak_at),
+        (5, 0., 95., 35., 2)
+    );
+    assert_eq!(
+        (b.net.count, b.net.min, b.net.max, b.net.mean, b.net.peak_at),
+        (6, 10., 1000., 250., 6)
+    );
+    db.save(&snapshot(8 * DAY + 1), &[], &cfg).unwrap();
+    assert!(db.graph_buckets(0, 100).unwrap().is_empty());
+    db.clear("snapshots").unwrap();
+    assert_eq!(
+        db.db.number("SELECT count(*) FROM graph_buckets").unwrap(),
+        Some(0)
+    );
+}
+
+#[test]
+fn repeated_shutdown_tick_and_damaged_summary_do_not_change_snapshot_history() {
+    let dir = Temp::new();
+    let mut db = dir.writer();
+    let cfg = Settings::default();
+    let mut s = snapshot(59);
+    s.hardware.cpu = Some(11.);
+    db.save(&s, &[], &cfg).unwrap();
+    s.at = 61;
+    db.save(&s, &[], &cfg).unwrap();
+    db.save(&s, &[Event::new(61, "monitoring", "stopped", "test")], &cfg)
+        .unwrap();
+    let graphs = db.graph_buckets(0, 61).unwrap();
+    assert_eq!(graphs.len(), 1);
+    assert_eq!(graphs[0].cpu.count, 2);
+    let mut broken = graphs[0].clone();
+    broken.cpu.peak_at = i64::MIN;
+    db.db
+        .exec("UPDATE graph_buckets SET data=?", &[Blob(&broken.encode())])
+        .unwrap();
+    assert!(db.graph_buckets(0, 61).unwrap().is_empty());
+    assert_eq!(db.snapshot(61).unwrap(), Some(s));
+}
+
+#[test]
+fn old_history_needs_no_migration_for_readers_and_keeps_exact_snapshots() {
+    let dir = Temp::new();
+    let mut db = dir.writer();
+    let mut old = snapshot(44);
+    old.hardware.cpu = Some(33.);
+    db.save(&old, &[], &Settings::default()).unwrap();
+    db.db.exec("DROP TRIGGER forget_graph", &[]).unwrap();
+    db.db.exec("DROP TABLE graph_buckets", &[]).unwrap();
+    drop(db);
+    let reader = Store::open(&dir.path(), false).unwrap();
+    assert!(reader.graph_buckets(0, 50).unwrap().is_empty());
+    assert_eq!(reader.loads(0, 50).unwrap(), vec![(44, 33.)]);
+    let mut db = dir.writer();
+    db.save(&snapshot(100), &[], &Settings::default()).unwrap();
+    assert_eq!(reader.snapshot(44).unwrap(), Some(old));
+    assert_eq!(reader.graph_buckets(0, 100).unwrap().len(), 1);
+    db.db.transaction(|| db.prune(0)).unwrap();
+    assert!(reader.graph_buckets(0, 100).unwrap().is_empty());
+}
+
+#[test]
 fn timestamp_seeks_are_inclusive_and_skip_payloads() {
     let dir = Temp::new();
     let mut writer = dir.writer();
@@ -326,6 +443,7 @@ fn rollback_and_corruption_errors() {
             .is_err()
     );
     assert_eq!(store.snapshot(1).unwrap(), None);
+    assert!(store.graph_buckets(0, 10).unwrap().is_empty());
     store.save(&snapshot(1), &[], &Settings::default()).unwrap();
     store
         .db
