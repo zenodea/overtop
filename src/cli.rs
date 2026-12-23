@@ -1,4 +1,5 @@
 //! Read-only queries. Validate the entire request before sampling or opening history.
+mod apps;
 mod args;
 mod human;
 mod report;
@@ -24,6 +25,7 @@ Usage: overtop [COMMAND] [OPTIONS] [--json]
   report [--security|--privacy|--new-apps|--network]  Summarize retained events (default 7d)
   status | doctor            Observation summary | collector coverage and limitations
   hardware                   CPU, memory, disk, GPU and sensors
+  apps                       Recorded app identities, SHA-256 changes, privacy and peers
   processes [--sort FIELD]   cpu (default), ram, gpu, pid, upload, download, read, write
   inspect --pid N            One process (check start time for PID reuse)
   tree --pid N [--start EPOCH]  Recorded ancestors and descendants (PID + start)
@@ -91,6 +93,8 @@ impl Query<'_> {
             } else if self.command == "network destinations" {
                 let peers = store.destinations(since, until, self.query, self.limit)?;
                 self.rows(peers, human::DESTINATIONS, human::destination)
+            } else if self.command == "apps" {
+                self.apps(&store, since, until)?
             } else if let Some(kind) = self.event_kind {
                 let events = store.filtered_events(
                     (since, until),

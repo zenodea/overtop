@@ -19,6 +19,8 @@ struct Report {
     access: BTreeSet<String>,
     findings: BTreeMap<String, usize>,
     security: usize,
+    fingerprints: BTreeMap<String, String>,
+    changed_paths: BTreeSet<String>,
     startup: usize,
     examples: Vec<String>,
 }
@@ -51,10 +53,25 @@ impl Report {
                 if e.detail.starts_with("LISTEN ") || e.detail.starts_with("UNCONN ") {
                     self.listeners += 1;
                 }
-                if !e.resource.is_empty() && !e.resource.ends_with(":0") && e.resource != "*" {
-                    if self.peers.insert(e.resource.clone()) {
-                        self.new_peers.insert(e.resource);
-                    }
+                if !e.resource.is_empty()
+                    && !e.resource.ends_with(":0")
+                    && e.resource != "*"
+                    && self.peers.insert(e.resource.clone())
+                {
+                    self.new_peers.insert(e.resource);
+                }
+            }
+            "process" if e.action == "fingerprinted" => {
+                if let Some(p) = e.process
+                    && !p.exe.is_empty()
+                    && !e.resource.is_empty()
+                    && self
+                        .fingerprints
+                        .entry(p.exe.clone())
+                        .or_insert_with(|| e.resource.clone())
+                        != &e.resource
+                {
+                    self.changed_paths.insert(p.exe);
                 }
             }
             "privacy" if matches!(e.action.as_str(), "started" | "observed" | "changed") => {
@@ -181,6 +198,12 @@ impl Report {
         }
         if section.is_empty() || section == "security" {
             add("security_detections", self.security.to_string());
+            add("fingerprinted_paths", self.fingerprints.len().to_string());
+            add("changed_paths", self.changed_paths.len().to_string());
+            add(
+                "changed_path_examples",
+                list(self.changed_paths.into_iter().take(10).collect()),
+            );
             add("startup_change_events", self.startup.to_string());
             add("security_examples", list(self.examples));
         }
@@ -249,6 +272,21 @@ mod tests {
         assert!(output.contains(r#""new_app_examples":["new\""]"#));
         assert!(output.contains(r#""events_in_window":3"#));
         assert!(!output.contains("socket_opens"));
+    }
+
+    #[test]
+    fn count_changed_paths_not_repeated_fingerprints() {
+        let mut report = Report::default();
+        for digest in ["b", "b", "a", "a"] {
+            let mut event = Event::new(10, "process", "fingerprinted", "test");
+            event.process = Some(crate::model::ProcessMeta {
+                exe: "/test".into(),
+                ..Default::default()
+            });
+            event.resource = digest.repeat(64);
+            report.observe(event, 0);
+        }
+        assert_eq!(report.changed_paths.len(), 1);
     }
 
     #[test]

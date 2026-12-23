@@ -103,6 +103,7 @@ impl<'a> Query<'a> {
             "tree" => "--at --pid --start --since --limit",
             "processes" => "--at --sort --query --limit",
             "network bandwidth" | "network destinations" => "--at --since --query --limit",
+            "apps" => "--at --since --query --limit",
             "privacy active" | "network connections" | "network listeners" | "system" => {
                 "--at --query --limit"
             }
@@ -122,13 +123,14 @@ impl<'a> Query<'a> {
             Some(s) => Some((since(s, until)?, until)),
             None if cmd == "report" => Some(((until - 7 * 86400).max(0), until)),
             None if cmd == "network destinations" => Some(((until - 86_400).max(0), until)),
-            None if event_kind.is_some() => Some((0, until)),
+            None if cmd == "apps" || event_kind.is_some() => Some((0, until)),
             None => None,
         };
         if matches!(cmd, "inspect" | "hardware") && range.is_none() && get("--limit").is_some() {
             return Err(format!("{cmd} --limit requires --since"));
         }
-        let max = if range.is_some() && matches!(cmd, "hardware" | "inspect" | "network bandwidth")
+        let max = if range.is_some()
+            && matches!(cmd, "hardware" | "inspect" | "network bandwidth" | "apps")
         {
             100
         } else {

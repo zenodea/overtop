@@ -28,9 +28,19 @@ overtop tree --pid 1234 --start 1749999000 --since 1h --at 1750000000 --json
 - `--new-apps`: process names with an observed start in the interval and no earlier retained event under that name. Names are not executable identities.
 - `--privacy`: distinct resource/app pairs observed active, plus first-seen detection counts. An open handle does not establish recording.
 - `--network`: socket opens (including LISTEN/UNCONN), distinct remote endpoints and how many have no earlier retained network event. Endpoint means address **and port**, not a unique machine. Traffic may be inbound or local.
-- `--security`: security detections and startup configuration changes, with the latest ten examples. A change does not prove execution.
+- `--security`: security detections and startup configuration changes, with the latest ten examples. Also counts fingerprinted paths with different observed hashes within the interval (up to ten example paths). A change does not prove execution or compromise.
 
 The full report also groups detection and monitoring events by category and severity. Counts use the entire interval, not a limited page; app and privacy examples are capped at 20 each. First/last event times and `events_in_window` refer to all events. A report can scan older retained events for comparison. Without earlier app or network observations the corresponding new count is unknown (`null`), not the entire first week’s activity. Pruning, downtime, disabled collectors and missing attribution affect results. First observation is not proof of installation, and event times do not measure monitoring uptime.
+
+## Application history
+
+`overtop apps --since 7d --query editor --json` summarizes retained observations, not the current contents of a path. Omit `--since` for all retained history. `--at` sets the inclusive end; `--query` matches an observed name or executable path, case-insensitive. `--limit` selects up to 100 apps, most recently observed first. Narrow the query if it matches more than 8192 identities.
+
+- Rows are grouped by exact executable path across users and processes. A missing path (including older events) gives a separate **label-only** row with `exe: null`; labels can be shared or misleading. `users`, `first_seen` and `last_seen` reflect positive process, privacy and socket events and the first and last saved samples in the range. They are not install or exit times. Gaps, brief processes and sessions without transitions can be missed.
+- `privacy` lists `resource` with `status` (`open` or `streaming`); `destinations` lists `remote` socket peers, not necessarily outbound connections. Each has `first_seen` and `last_seen` in the selected observations. First seen does not imply new permission or prove transmission.
+- `fingerprints` is newest first (`at`, `sha256`, `signing`); repeated identical hashes collapse. `sha256_changes` counts displayed transitions at the same path, not malware findings, and is null without a fingerprint. Lists are capped at 64 items per app; `limited` names any truncated lists.
+
+The daemon checks regular executable files on disk, **not** the image in memory. One background worker checks up to 32 paths and hashes up to eight files / 256 MiB per batch. File identity and timestamps are cached for up to 4096 paths, rechecked after five minutes. Short-lived apps, unavailable or oversized files, missing helpers and timeouts can leave gaps. SHA-256 uses local `sha256sum` (Linux) or `openssl` (macOS). macOS `codesign -dvv` supplies optional signing labels, **not** a signature or trust verification. No binary data is saved. Successful scans are `process` events with action `fingerprinted`, hash in `resource` and signing text in `detail`. Clearing process events removes these observations. No checks are run by history readers.
 
 ## Single observations
 
