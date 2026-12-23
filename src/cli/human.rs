@@ -158,7 +158,7 @@ pub(super) fn source(s: &Source) -> String {
 }
 
 pub(super) fn event(e: &Event) -> String {
-    clean(&format!(
+    let mut row = format!(
         "{} {:<8} {:<10} {:<12} {:<12} {:>7} {}  {}  {}  {}",
         e.at,
         e.level,
@@ -170,5 +170,18 @@ pub(super) fn event(e: &Event) -> String {
         e.resource,
         e.title,
         e.detail
-    ))
+    );
+    if e.kind == "process"
+        && let Some(p) = &e.process
+    {
+        row.push_str(&format!(
+            " start={} parent={}@{} user={} exe={}",
+            e.start,
+            p.ppid,
+            number(p.parent_start),
+            p.user,
+            p.exe
+        ));
+    }
+    clean(&row)
 }
