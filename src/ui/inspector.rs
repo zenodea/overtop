@@ -468,6 +468,9 @@ impl App {
             d.attribution(&e.app);
         }
         d.section("Event");
+        if let Some(category) = e.category() {
+            d.field("Category", category, Normal);
+        }
         d.pair(
             fact("Time", timestamp(e.at), Normal),
             fact("Unix time", e.at, Dim),

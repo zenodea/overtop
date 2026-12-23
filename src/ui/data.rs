@@ -244,19 +244,34 @@ impl Table {
         }
     }
     fn events(&mut self, events: &[Event], kind: &str, hidden: &[Event]) {
+        let findings = kind == "findings";
         self.columns(&[
             ("Time", 10),
-            ("Kind", 12),
+            if findings {
+                ("Category", 13)
+            } else {
+                ("Kind", 12)
+            },
             ("Level", 10),
             ("Event", 35),
             ("App", 16),
         ]);
         for (index, e) in events.iter().enumerate() {
-            if (!kind.is_empty() && e.kind != kind) || hidden.contains(e) {
+            let label = if findings {
+                let Some(category) = e.category() else {
+                    continue;
+                };
+                category
+            } else if kind.is_empty() || e.kind == kind {
+                &e.kind
+            } else {
+                continue;
+            };
+            if hidden.contains(e) {
                 continue;
             }
             // The same finding again is one line, at its latest time.
-            let same = |o: &&Event| kind == "detection" && o.kind == kind && o.title == e.title;
+            let same = |o: &&Event| findings && o.title == e.title && o.category() == Some(label);
             if events[..index].iter().any(|o| same(&o)) {
                 continue;
             }
@@ -264,7 +279,7 @@ impl Table {
             let r = self.add(
                 vec![
                     clock(e.at),
-                    e.kind.clone(),
+                    label.into(),
                     e.level.clone(),
                     counted(&e.title, times.max(1)),
                     e.app.clone(),
@@ -592,7 +607,7 @@ impl App {
                 t.order(kind, self.sort, self.reverse);
             }
             (HISTORY, 0) => t.events(e, "", &[]),
-            (HISTORY, 1) => t.events(e, "detection", &self.dismissed),
+            (HISTORY, 1) => t.events(e, "findings", &self.dismissed),
             (HISTORY, _) => t.events(e, &kind.to_lowercase(), &[]),
             (SETTINGS, 2) => t.sources(s, &self.view.heads),
             _ => self.settings_rows(&mut t),

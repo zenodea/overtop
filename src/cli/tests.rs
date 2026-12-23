@@ -27,6 +27,9 @@ fn validate_before_reading_data() {
         "history --limit 0",
         "history --kind missing",
         "history --severity high",
+        "history --category unknown",
+        "detections --category",
+        "processes --category security",
         "history --since 200 --at 100",
         "history --since 99999999999999999d",
         "history --since 0h",
@@ -68,6 +71,31 @@ fn event_windows_and_filters() {
         assert_eq!(q.range, Some((20, 123)));
         assert_eq!(q.event_kind, Some(kind));
     }
+}
+
+#[test]
+fn finding_categories_use_rule_identifiers_in_both_formats() {
+    for (kind, action, category) in [
+        ("detection", "threshold", "performance"),
+        ("detection", "anomaly", "performance"),
+        ("detection", "first_seen", "privacy"),
+        ("detection", "overlap", "privacy"),
+        ("detection", "ip_match", "security"),
+        ("monitoring", "gap", "monitoring"),
+    ] {
+        let argv = args(&format!("detections --category {category}"));
+        let q = Query::parse(&argv, 123).unwrap();
+        assert_eq!((q.event_kind, q.category), (Some(kind), Some(category)));
+        let event = Event::new(1, kind, action, "Test");
+        assert!(human::event(&event).contains(category));
+        assert!(
+            event
+                .json()
+                .contains(&format!(r#""category":"{category}""#))
+        );
+    }
+    let raw = Event::new(1, "privacy", "opened", "Camera");
+    assert!(raw.json().contains(r#""category":null"#));
 }
 
 #[test]

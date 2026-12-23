@@ -12,6 +12,8 @@ overtop privacy history --since 24h --limit 20
 overtop network listeners --json
 overtop history --kind process --query editor --since 2h --json
 overtop detections --severity warning --since 7d --json
+overtop detections --category performance --since 1h
+overtop history --category monitoring --json
 overtop hardware --since 15m --limit 30 --json
 overtop inspect --pid 1234 --at 1750000000 --json
 overtop inspect --pid 1234 --since 1h --at 1750000000 --json
@@ -39,6 +41,8 @@ All queries in this table accept `--at EPOCH` to select the **latest recorded sa
 `--since` accepts an inclusive Unix timestamp or a positive integer with `s`, `m`, `h` or `d`. Durations count back from `--at EPOCH` (inclusive range end), or now if omitted. Use **seconds**, not milliseconds. `--limit N` defaults to 100, range 1–1000 except for sample histories (1–100).
 
 **Events** return an array of the newest matching records, newest first. Omit `--since` to search all retained events. `history --kind KIND` selects `privacy`, `network`, `process`, `system`, `log`, `detection`, `monitoring` or `action`; omit `--kind` for all. `privacy history`, `network history`, `system logs` and `detections` select the `privacy`, `network`, `log` and `detection` kinds respectively. All support `--severity info|notice|warning|critical` (exact match) and `--query TEXT` (case-insensitive substring of event text fields or PID). Filters apply before `--limit`. Log collection is opt-in.
+
+`history` and `detections` accept `--category NAME` to narrow findings independently of severity. `performance` covers sustained CPU and upload thresholds or anomalies, `privacy` covers first observed access and simultaneous access and upload, `security` covers local IP list matches, and `monitoring` covers gaps, source changes and service events. `detections --category monitoring` selects monitoring records instead of the default detection kind. A category is not a verdict. Human tables and JSON (`category`) derive it from the rule, including for old recordings. Other events show `-` or JSON `null`; for raw privacy activity use `privacy history`.
 
 **Sample histories** require `--since`. They return the newest N stored samples in **chronological** order. Storage can thin older samples. Gaps must not be treated as zero usage.
 

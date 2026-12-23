@@ -12,6 +12,7 @@ pub(super) struct Query<'a> {
     pub sort: &'a str,
     pub event_kind: Option<&'a str>,
     pub severity: &'a str,
+    pub category: Option<&'a str>,
 }
 
 fn epoch(s: &str) -> Result<i64, String> {
@@ -52,8 +53,8 @@ impl<'a> Query<'a> {
             }
             let value = match arg {
                 "--json" => "",
-                "--pid" | "--limit" | "--query" | "--sort" | "--kind" | "--severity" | "--at"
-                | "--since" => args
+                "--pid" | "--limit" | "--query" | "--sort" | "--kind" | "--category"
+                | "--severity" | "--at" | "--since" => args
                     .next()
                     .filter(|s| !s.is_empty() && !s.starts_with("--"))
                     .ok_or_else(|| format!("missing value for {arg}"))?,
@@ -71,11 +72,22 @@ impl<'a> Query<'a> {
         };
         let cmd = command.as_str();
         let get = |key| options.get(key).copied();
+        let category = get("--category");
+        let category_kind = match category {
+            Some("monitoring") => Some("monitoring"),
+            Some("security" | "privacy" | "performance") => Some("detection"),
+            None => None,
+            _ => {
+                return Err(
+                    "--category must be performance, privacy, security or monitoring".into(),
+                );
+            }
+        };
         let event_kind = match cmd {
-            "history" => Some(get("--kind").unwrap_or("")),
+            "history" => Some(get("--kind").or(category_kind).unwrap_or("")),
             "privacy history" => Some("privacy"),
             "network history" => Some("network"),
-            "detections" => Some("detection"),
+            "detections" => Some(category_kind.unwrap_or("detection")),
             "system logs" => Some("log"),
             _ => None,
         };
@@ -89,7 +101,8 @@ impl<'a> Query<'a> {
             "privacy active" | "network connections" | "network listeners" | "system" => {
                 "--at --query --limit"
             }
-            "history" => "--at --since --limit --query --kind --severity",
+            "history" => "--at --since --limit --query --kind --severity --category",
+            "detections" => "--at --since --limit --query --severity --category",
             _ if event_kind.is_some() => "--at --since --limit --query --severity",
             _ => return Err(format!("unknown command: {cmd}; try overtop --help")),
         };
@@ -164,6 +177,7 @@ impl<'a> Query<'a> {
             sort,
             event_kind,
             severity,
+            category,
         })
     }
 }

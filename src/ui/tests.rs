@@ -369,6 +369,27 @@ fn the_sidebar_of_processes_is_about_the_one_under_the_cursor() {
 }
 
 #[test]
+fn findings_filter_by_category_not_title() {
+    let mut u = sample(1_800_000_000);
+    u.events = vec![
+        Event::new(10, "detection", "anomaly", "monitoring"),
+        Event::new(11, "monitoring", "gap", "Paused"),
+    ];
+    let mut a = App::new(u, 0.);
+    a.change(HISTORY, 1);
+    assert!(a.render(120, 40).plain().contains("performance"));
+    for key in "fmonitoring".chars() {
+        a.handle(Key::Char(key)).unwrap();
+    }
+    a.handle(Key::Enter).unwrap();
+    let t = a.table();
+    assert_eq!(t.rows.len(), 1);
+    assert_eq!(t.rows[0].cells[1], "monitoring");
+    a.handle(Key::Esc).unwrap();
+    assert_eq!(a.table().rows.len(), 2);
+}
+
+#[test]
 fn activity_counts_repeats_and_forgets_dismissed_findings() {
     let mut u = sample(1_800_000_000);
     for i in 0..3 {

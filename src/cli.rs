@@ -33,6 +33,7 @@ Usage: overtop [COMMAND] [OPTIONS] [--json]
   --at EPOCH                 Latest stored sample at/before Unix seconds; range end for history
   --since 24h|EPOCH          Range start (s, m, h, d or Unix seconds). Also selects sample
                              history for hardware, network bandwidth and inspect
+  --category NAME            Findings in history/detections: performance, privacy, security, monitoring
   --severity LEVEL           Exact event level: info, notice, warning or critical
   --query TEXT               Substring filter for lists and events
   --limit N                  Newest N events/samples or first N rows (1–1000, default 100;
@@ -77,15 +78,15 @@ impl Query<'_> {
         if let Some((since, until)) = self.range {
             let store = Store::open(&config::db_path(), false)?;
             let data = if let Some(kind) = self.event_kind {
-                let events = store.events_with_level(
-                    since,
-                    until,
+                let events = store.filtered_events(
+                    (since, until),
                     kind,
                     self.query,
                     self.severity,
+                    self.category,
                     self.limit,
                 )?;
-                self.rows(events, "TIME       LEVEL    KIND       ACTION           PID APP  RESOURCE  TITLE  DETAIL", human::event)
+                self.rows(events, "TIME       LEVEL    KIND       CATEGORY     ACTION           PID APP  RESOURCE  TITLE  DETAIL", human::event)
             } else {
                 self.series(store.series(since, until, self.limit)?)
             };

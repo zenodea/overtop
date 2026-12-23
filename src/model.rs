@@ -1,7 +1,7 @@
 //! Shared observations. Unix seconds, byte counts, rates per second, percentages (not fractions).
 //! None always means unobserved, not zero. Never store command lines or captured content.
 macro_rules! record {
-    ($name:ident { $($field:ident: $ty:ty,)* }) => {
+    ($name:ident { $($field:ident: $ty:ty,)* } $(, $derived:ident)?) => {
         #[derive(Clone, Debug, Default, PartialEq)]
         pub struct $name { $(pub $field: $ty,)* }
         impl crate::codec::Value for $name {
@@ -10,7 +10,10 @@ macro_rules! record {
                 Some(Self { $($field: <$ty as crate::codec::Value>::read(buf)?,)* })
             }
             fn json(&self) -> String {
-                format!("{{{}}}", [$(format!("\"{}\":{}", stringify!($field), self.$field.json())),*].join(","))
+                format!("{{{}}}", [
+                    $(format!("\"{}\":{}", stringify!($field), self.$field.json()),)*
+                    $(format!("\"{}\":{}", stringify!($derived), self.$derived().map(String::from).json()),)?
+                ].join(","))
             }
         }
     }
@@ -61,7 +64,7 @@ record!(Event {
     at: i64, kind: String, action: String, level: String, resource: String,
     pid: Option<u32>, start: i64, app: String, title: String, detail: String,
     access_status: String, observed_since: Option<i64>,
-});
+}, category);
 
 impl Snapshot {
     pub fn source(&mut self, name: &str, state: &str, detail: impl Into<String>) {
@@ -77,6 +80,17 @@ impl Snapshot {
 }
 
 impl Event {
+    // Derive from stable rule identifiers so old recordings need no migration.
+    pub fn category(&self) -> Option<&'static str> {
+        match (self.kind.as_str(), self.action.as_str()) {
+            ("monitoring", _) => Some("monitoring"),
+            ("detection", "threshold" | "anomaly") => Some("performance"),
+            ("detection", "first_seen" | "overlap") => Some("privacy"),
+            ("detection", _) => Some("security"),
+            _ => None,
+        }
+    }
+
     pub fn new(at: i64, kind: &str, action: &str, title: impl Into<String>) -> Self {
         Self {
             at,

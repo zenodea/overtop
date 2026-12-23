@@ -208,6 +208,18 @@ impl Store {
         level: &str,
         limit: usize,
     ) -> Result<Vec<Event>, String> {
+        self.filtered_events((since, until), kind, query, level, None, limit)
+    }
+
+    pub(crate) fn filtered_events(
+        &self,
+        (since, until): (i64, i64),
+        kind: &str,
+        query: &str,
+        level: &str,
+        category: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Event>, String> {
         let mut sql = String::from("SELECT data FROM events WHERE at BETWEEN ? AND ?");
         let mut args = vec![Int(since), Int(until)];
         if !kind.is_empty() {
@@ -226,7 +238,9 @@ impl Store {
             && let Some(bytes) = rows.next_blob()?
         {
             let e = Event::decode(bytes).ok_or("invalid event record")?;
-            if query.is_empty() || matches_query(&e, &query) {
+            if (category.is_none() || category == e.category())
+                && (query.is_empty() || matches_query(&e, &query))
+            {
                 out.push(e);
             }
         }
@@ -364,6 +378,7 @@ impl Store {
 
 fn matches_query(e: &Event, query: &str) -> bool {
     [
+        e.category().unwrap_or_default(),
         &e.kind,
         &e.action,
         &e.level,

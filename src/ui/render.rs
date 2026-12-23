@@ -597,6 +597,7 @@ impl App {
             keys.push(("!", "act"));
         }
         if (self.page, self.tab) == (HISTORY, 1) {
+            keys.push(("f", "category"));
             keys.push(("d", "dismiss"));
         }
         if self.page != GRAPHS && self.query.is_empty() {
