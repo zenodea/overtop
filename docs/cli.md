@@ -17,6 +17,7 @@ overtop history --category monitoring --json
 overtop hardware --since 15m --limit 30 --json
 overtop inspect --pid 1234 --at 1750000000 --json
 overtop inspect --pid 1234 --since 1h --at 1750000000 --json
+overtop tree --pid 1234 --start 1749999000 --since 1h --at 1750000000 --json
 ```
 
 ## Investigation report
@@ -64,6 +65,12 @@ On first writable open, the recorder adds one nullable event column. No manual m
 - `hardware --since …` → `[{"at":…, "hardware":…}, …]`
 - `network bandwidth --since …` → `[{"at":…, "interfaces":[…]}, …]`; `--query` filters interface names within each sample, up to 1000 matches per sample.
 - `inspect --pid N --since …` → `[{"at":…, "process":…}, …]`; `process` is `null` where not observed. Check **both PID and start time** before attributing values across samples. PIDs can be reused.
+
+### Historical process trees
+
+`tree --pid N [--start EPOCH] [--since …] [--at EPOCH] [--limit N] [--json]` shows retained ancestors, the selected process and its descendants, including processes no longer observed. If a PID has multiple starts in the result window, specify `--start` using the `start` value from `history --kind process --query N --json`. Unknown start times are excluded. Parent links use the earliest available parent observation in the range, matched by **both** PID and start, never PID alone. A later reparenting may appear in the latest event. This is not proof of who launched a process, nor a picture of simultaneous activity.
+
+The query uses up to the newest 50,000 process events and the latest stored sample in the range. Narrow `--at` and `--since` for older investigations. Missing samples, gaps, older records without metadata and retention can leave branches incomplete. `--limit` counts nodes, prioritizing the target and nearest ancestors. JSON `data` contains `truncated` (scan limit, output limit or cycle) and `nodes`. Each node has `relation` (`ancestor`, `target`, `descendant`), `distance` from the target, `first_at`, `parent_pid`, `parent_start` and `latest` (a lifecycle event, or `action: sampled` for a snapshot). Times are retained observations, not exact lifetimes.
 
 ## JSON contract, version 1
 
