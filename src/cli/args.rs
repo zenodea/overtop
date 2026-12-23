@@ -13,6 +13,7 @@ pub(super) struct Query<'a> {
     pub event_kind: Option<&'a str>,
     pub severity: &'a str,
     pub category: Option<&'a str>,
+    pub section: &'a str,
 }
 
 fn epoch(s: &str) -> Result<i64, String> {
@@ -52,7 +53,7 @@ impl<'a> Query<'a> {
                 continue;
             }
             let value = match arg {
-                "--json" => "",
+                "--json" | "--security" | "--privacy" | "--new-apps" | "--network" => "",
                 "--pid" | "--limit" | "--query" | "--sort" | "--kind" | "--category"
                 | "--severity" | "--at" | "--since" => args
                     .next()
@@ -94,6 +95,7 @@ impl<'a> Query<'a> {
         let allowed = match cmd {
             "help" | "config" | "service" => "",
             "status" | "doctor" => "--at",
+            "report" => "--since --at --security --privacy --new-apps --network",
             "hardware" => "--at --since --limit",
             "inspect" => "--at --pid --since --limit",
             "processes" => "--at --sort --query --limit",
@@ -115,6 +117,7 @@ impl<'a> Query<'a> {
         let until = at.unwrap_or(now);
         let range = match get("--since") {
             Some(s) => Some((since(s, until)?, until)),
+            None if cmd == "report" => Some(((until - 7 * 86400).max(0), until)),
             None if event_kind.is_some() => Some((0, until)),
             None => None,
         };
@@ -166,7 +169,15 @@ impl<'a> Query<'a> {
         if !matches!(severity, "" | "info" | "notice" | "warning" | "critical") {
             return Err("--severity must be info, notice, warning or critical".into());
         }
+        let mut sections = ["--security", "--privacy", "--new-apps", "--network"]
+            .into_iter()
+            .filter(|s| options.contains_key(s));
+        let section = sections.next().unwrap_or("").trim_start_matches('-');
+        if sections.next().is_some() {
+            return Err("select at most one report section".into());
+        }
         Ok(Self {
+            section,
             command,
             json: get("--json").is_some(),
             at,

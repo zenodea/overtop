@@ -1,6 +1,7 @@
 //! Read-only queries. Validate the entire request before sampling or opening history.
 mod args;
 mod human;
+mod report;
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +20,7 @@ Usage: overtop [COMMAND] [OPTIONS] [--json]
 
   (no command)               Interactive dashboard
   daemon                     Record history in the foreground
+  report [--security|--privacy|--new-apps|--network]  Summarize retained events (default 7d)
   status | doctor            Observation summary | collector coverage and limitations
   hardware                   CPU, memory, disk, GPU and sensors
   processes [--sort FIELD]   cpu (default), ram, gpu, pid, upload, download, read, write
@@ -77,6 +79,10 @@ impl Query<'_> {
         }
         if let Some((since, until)) = self.range {
             let store = Store::open(&config::db_path(), false)?;
+            if self.command == "report" {
+                let data = report::run(&store, since, until, self.section, self.json)?;
+                return Ok(self.output(None, &[], data));
+            }
             let data = if let Some(kind) = self.event_kind {
                 let events = store.filtered_events(
                     (since, until),

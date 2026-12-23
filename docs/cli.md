@@ -19,6 +19,17 @@ overtop inspect --pid 1234 --at 1750000000 --json
 overtop inspect --pid 1234 --since 1h --at 1750000000 --json
 ```
 
+## Investigation report
+
+`overtop report --since 7d --json` summarizes retained events over an inclusive interval ending now or at `--at EPOCH`. Seven days is the default. Omit `--json` for text. Select at most one section:
+
+- `--new-apps`: process names with an observed start in the interval and no earlier retained event under that name. Names are not executable identities.
+- `--privacy`: distinct resource/app pairs observed active, plus first-seen detection counts. An open handle does not establish recording.
+- `--network`: socket opens (including LISTEN/UNCONN), distinct remote endpoints and how many have no earlier retained network event. Endpoint means address **and port**, not a unique machine. Traffic may be inbound or local.
+- `--security`: security detections and startup configuration changes, with the latest ten examples. A change does not prove execution.
+
+The full report also groups detection and monitoring events by category and severity. Counts use the entire interval, not a limited page; app and privacy examples are capped at 20 each. First/last event times and `events_in_window` refer to all events. A report can scan older retained events for comparison. Without earlier app or network observations the corresponding new count is unknown (`null`), not the entire first week’s activity. Pruning, downtime, disabled collectors and missing attribution affect results. First observation is not proof of installation, and event times do not measure monitoring uptime.
+
 ## Single observations
 
 All queries in this table accept `--at EPOCH` to select the **latest recorded sample at or before** that Unix second. The returned `at` is the actual sample time. No matching sample is an error. Commands marked **list** accept `--limit N` and `--query TEXT` (case-insensitive substring; filter before limiting).
