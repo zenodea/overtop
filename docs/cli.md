@@ -10,6 +10,7 @@ overtop processes --sort upload --limit 10 --json
 overtop privacy active --query microphone --json
 overtop privacy history --since 24h --limit 20
 overtop network listeners --json
+overtop network destinations --since 12h --query editor --json
 overtop history --kind process --query editor --since 2h --json
 overtop detections --severity warning --since 7d --json
 overtop detections --category performance --since 1h
@@ -59,6 +60,12 @@ All queries in this table accept `--at EPOCH` to select the **latest recorded sa
 `history --kind process` distinguishes `observed` (baseline or coverage gap), `started`, `changed` (name, executable, user or parent observation) and `stopped` (no longer seen). These are samples, not an exec/exit audit: brief processes can be missed. `observed_since` starts at the first observation in that continuous run; `start` is the OS process start in Unix seconds. Check `(pid, start)` together; reuse inside the same second may be indistinguishable. `process` adds `{exe, user, ppid, parent_start}` on process and attributed events. Paths or users can be empty; `parent_start` is null unless the same sample contains a plausible parent. `--query` also searches path, user and parent PID. Legacy records without metadata have `process: null`.
 
 On first writable open, the recorder adds one nullable event column. No manual migration or history rewrite is needed. Older versions can still read and write the original records; downgrade by stopping the new recorder and restarting the old one. The extra column is ignored, not erased. Metadata follows the retention and clearing rules of the event that contains it.
+
+**`network destinations`** returns an array grouped by recorded `app` name (empty if unknown), `protocol` and `remote` IP:port. It defaults to the last 24h, ending at `--at` or now. `--query` matches app, protocol, remote or scope case-insensitively. `--limit` applies to groups, ordered by observed upload bytes, download bytes and last sighting descending, unknown bytes last. Narrow the query if it matches more than 100,000 groups.
+
+- `scope` is an address classification only: `loopback`, `private` (RFC 1918 or IPv6 ULA), `link-local`, `shared` (100.64/10), `multicast` or `other`. IPv4-mapped IPv6 is classified as IPv4. `other` does not guarantee public reachability. No DNS or external lookups.
+- `first_seen` and `last_seen` bound the **observations in range**, not the connection lifetime. `samples` counts distinct sample times, `observations` counts socket rows across those samples, and `first_sightings` counts rows first seen at that tick (including startup or rediscovery, **not** confirmed opens). Both inbound and outbound peers can appear. Listeners, unconnected sockets and wildcard endpoints are excluded. Apps sharing a name are combined.
+- `rx_bytes`/`tx_bytes` sum **observed** counter changes only; `rx_observations`/`tx_observations` count contributing socket intervals. Both interval endpoints must fall in range. Missing, reset or interrupted counters contribute nothing; no measurements means `null`, not zero. Old snapshots establish presence only. Short flows, shared sockets and changes of ownership can be missed. Linux uses established TCP counters; macOS uses nettop, including UDP when available. These are neither complete traffic totals nor evidence of what was sent.
 
 **Sample histories** require `--since`. They return the newest N stored samples in **chronological** order. Storage can thin older samples. Gaps must not be treated as zero usage.
 

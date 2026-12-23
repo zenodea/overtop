@@ -29,6 +29,7 @@ Usage: overtop [COMMAND] [OPTIONS] [--json]
   tree --pid N [--start EPOCH]  Recorded ancestors and descendants (PID + start)
   privacy [active|history]   Open/streaming access or privacy events
   network [connections|listeners|bandwidth|history]
+  network destinations       Observed peers and byte deltas by app (default: last 24h)
   system [logs]              System metrics or recorded log events
   history [--kind KIND]      privacy, network, process, system, log, detection, monitoring, action
   detections                 Recorded detection events
@@ -87,6 +88,9 @@ impl Query<'_> {
             }
             let data = if self.command == "tree" {
                 tree::render(&store, since, until, self)?
+            } else if self.command == "network destinations" {
+                let peers = store.destinations(since, until, self.query, self.limit)?;
+                self.rows(peers, human::DESTINATIONS, human::destination)
             } else if let Some(kind) = self.event_kind {
                 let events = store.filtered_events(
                     (since, until),
@@ -140,11 +144,13 @@ impl Query<'_> {
 
     fn rows<T: Value>(&self, mut rows: Vec<T>, header: &str, row: fn(&T) -> String) -> String {
         // For series, --limit counts samples (not interfaces within each sample).
-        rows.truncate(if self.range.is_some() && self.event_kind.is_none() {
-            1000
-        } else {
-            self.limit
-        });
+        rows.truncate(
+            if self.range.is_some() && self.command == "network bandwidth" {
+                1000
+            } else {
+                self.limit
+            },
+        );
         if self.json {
             rows.json()
         } else if rows.is_empty() {

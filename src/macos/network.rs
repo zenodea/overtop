@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 
 #[derive(Default)]
 pub(super) struct Network {
+    pub(super) destinations: DestinationTick,
     links: HashMap<String, [u64; 2]>,
     sockets: HashMap<Key, (i64, Option<[u64; 2]>)>, // first seen, bytes in and out
 }
@@ -144,6 +145,7 @@ impl Network {
             }
             return;
         }
+        self.destinations = DestinationTick::new(s.at, old.destinations.at, cfg.interval);
         let mut missing_links = false;
         if let Ok(out) = output("/usr/sbin/netstat", &["-ibnd"]) {
             for line in out.lines().filter(|line| line.contains("<Link#")) {
@@ -235,7 +237,7 @@ impl Network {
                 }
             }
             self.sockets.insert(key, (since, socket.bytes));
-            s.connections.push(Connection {
+            let connection = Connection {
                 protocol: socket.protocol.into(),
                 local: socket.local,
                 remote: socket.remote,
@@ -245,7 +247,9 @@ impl Network {
                 rx_bps,
                 tx_bps,
                 since,
-            });
+            };
+            self.destinations.observe(&connection, socket.bytes, before);
+            s.connections.push(connection);
         }
         s.connections
             .sort_by(|a, b| (a.pid, &a.local, &a.remote).cmp(&(b.pid, &b.local, &b.remote)));

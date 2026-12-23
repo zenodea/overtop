@@ -166,6 +166,14 @@ impl Statement<'_> {
             .then(|| unsafe { sqlite3_column_int64(self.1, 0) }))
     }
 
+    pub fn next_tagged_blob(&mut self) -> Result<Option<(i64, &[u8])>, String> {
+        let stmt = self.1;
+        Ok(self.next_blob()?.map(|bytes| {
+            // The borrowed blob pins the current row. Column 1 is an integer tag.
+            (unsafe { sqlite3_column_int64(stmt, 1) }, bytes)
+        }))
+    }
+
     pub fn next_blob(&mut self) -> Result<Option<&[u8]>, String> {
         if !self.step()? {
             return Ok(None);

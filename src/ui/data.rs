@@ -646,6 +646,7 @@ impl App {
                 let scope = match kind {
                     "all" => "All events and snapshots",
                     "snapshots" => "All metric and activity snapshots",
+                    "network" => "Events and destination counters · full snapshots unaffected",
                     _ => "Events only · snapshots unaffected",
                 };
                 t.add(

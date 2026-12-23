@@ -453,6 +453,105 @@ fn rollback_and_corruption_errors() {
 }
 
 #[test]
+fn destination_history_merges_old_snapshots_and_counter_intervals_once() {
+    let dir = Temp::new();
+    let mut db = dir.writer();
+    let cfg = Settings::default();
+    let mut c = crate::model::Connection {
+        protocol: "TCP".into(),
+        app: "Editor".into(),
+        remote: "10.0.1.2:443".into(),
+        state: "ESTABLISHED".into(),
+        since: 10,
+        tx_bps: Some(1000),
+        ..Default::default()
+    };
+    let mut s = snapshot(10);
+    s.connections.push(c.clone());
+    db.save(&s, &[], &cfg).unwrap();
+    db.db.exec("DROP TABLE destination_samples", &[]).unwrap();
+    let reader = Store::open(&dir.path(), false).unwrap();
+    let old = reader.destinations(0, 10, "", 1).unwrap();
+    assert_eq!((old[0].first_sightings, old[0].tx_bytes), (1, None));
+    let mut db = dir.writer();
+    s.at = 20;
+    let mut a = DestinationTick::new(20, 18, 2);
+    a.observe(&c, Some([5, 90]), Some([5, 10]));
+    a.observe(&c, Some([10, 30]), Some([5, 40])); // tx reset
+    db.save_with_destinations(&s, &[], &cfg, &a).unwrap();
+    s.at = 22; // No full snapshot at this tick.
+    let mut b = DestinationTick::new(22, 20, 2);
+    b.observe(&c, Some([2, 100]), Some([5, 90])); // rx reset
+    c.app = "Other".into();
+    b.observe(&c, Some([0, 200]), Some([0, 10]));
+    c.state = "LISTEN".into();
+    b.observe(&c, None, None);
+    assert_eq!(b.peers.len(), 2);
+    for _ in 0..2 {
+        db.save_with_destinations(&s, &[], &cfg, &b).unwrap();
+    }
+    let rows = reader.destinations(0, 22, "private", 2).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].app.as_str(), rows[0].rx_bytes), ("Other", Some(0)));
+    let row = &rows[1];
+    assert_eq!(
+        (row.first_seen, row.last_seen, row.samples, row.observations),
+        (10, 22, 3, 4)
+    );
+    assert_eq!((row.rx_bytes, row.tx_bytes), (Some(5), Some(90)));
+    assert_eq!((row.rx_observations, row.tx_observations), (2, 2));
+    let clipped = reader.destinations(20, 22, "EDIT", 1).unwrap();
+    assert_eq!((clipped[0].rx_bytes, clipped[0].tx_bytes), (None, Some(10)));
+    let mut gap = DestinationTick::new(100, 22, 2);
+    gap.observe(&s.connections[0], Some([99, 99]), Some([1, 1]));
+    assert_eq!(gap.peers[0].tx_bytes, None);
+    db.clear("network").unwrap();
+    let retained = reader.destinations(0, 22, "", 1).unwrap();
+    assert_eq!((retained[0].samples, retained[0].tx_bytes), (2, None));
+    db.clear("snapshots").unwrap();
+    assert!(reader.destinations(0, 22, "", 1).unwrap().is_empty());
+}
+
+#[test]
+fn destination_samples_roll_back_and_follow_retention_and_budget() {
+    let dir = Temp::new();
+    let mut db = dir.writer();
+    let cfg = Settings {
+        retention_days: 1,
+        ..Default::default()
+    };
+    let mut tick = DestinationTick::new(10, 8, 2);
+    tick.observe(
+        &crate::model::Connection {
+            remote: "[::1]:80".into(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    db.db
+        .exec(
+            "CREATE TRIGGER reject BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'reject'); END",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        db.save_with_destinations(&snapshot(10), &[Event::default()], &cfg, &tick)
+            .is_err()
+    );
+    assert!(db.destinations(0, 10, "", 1).unwrap().is_empty());
+    db.save_with_destinations(&snapshot(10), &[], &cfg, &tick)
+        .unwrap();
+    tick.at = DAY + 11;
+    db.save_with_destinations(&snapshot(tick.at), &[], &cfg, &tick)
+        .unwrap();
+    assert_eq!(db.destinations(0, tick.at, "", 1).unwrap()[0].samples, 1);
+    db.db.exec("DELETE FROM snapshots", &[]).unwrap();
+    db.db.transaction(|| db.prune(0)).unwrap();
+    assert!(db.destinations(0, tick.at, "", 1).unwrap().is_empty());
+}
+
+#[test]
 fn reject_symlinks_and_public_files() {
     let dir = Temp::new();
     let path = dir.path();
