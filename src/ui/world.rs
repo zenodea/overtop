@@ -3,7 +3,6 @@
 use super::*;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    path::Path,
     sync::mpsc,
     thread,
 };
@@ -753,12 +752,6 @@ impl World {
     }
 }
 
-pub(super) fn physical(card: &str) -> bool {
-    if cfg!(target_os = "macos") {
-        return card.starts_with("en");
-    }
-    Path::new(&format!("/sys/class/net/{card}/device")).exists()
-}
 /// The names of plugged in USB devices.
 fn usb() -> Vec<String> {
     let list = std::fs::read_dir("/sys/bus/usb/devices")
