@@ -46,6 +46,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn sqlite3_step(stmt: Handle) -> c_int;
     fn sqlite3_column_int64(stmt: Handle, i: c_int) -> i64;
+    fn sqlite3_column_type(stmt: Handle, i: c_int) -> c_int;
     fn sqlite3_column_blob(stmt: Handle, i: c_int) -> *const c_void;
     fn sqlite3_column_bytes(stmt: Handle, i: c_int) -> c_int;
 }
@@ -54,6 +55,7 @@ pub enum Param<'a> {
     Int(i64),
     Text(&'a str),
     Blob(&'a [u8]),
+    Null,
 }
 
 pub struct Db(Handle);
@@ -115,6 +117,7 @@ impl Db {
             // NULL destructor means SQLITE_STATIC: all slices live through finalize.
             self.check(unsafe {
                 match param {
+                    Param::Null => continue, // Freshly prepared parameters default to NULL.
                     Param::Int(n) => sqlite3_bind_int64(raw, i, *n),
                     Param::Text(s) => {
                         sqlite3_bind_text(raw, i, s.as_ptr().cast(), len(s.len())?, None)
@@ -167,14 +170,24 @@ impl Statement<'_> {
         if !self.step()? {
             return Ok(None);
         }
-        // The exclusive borrow prevents stepping or finalizing while the row is in use.
-        let p = unsafe { sqlite3_column_blob(self.1, 0) };
+        self.blob(0).map(Some)
+    }
+
+    pub(super) fn optional_blob(&self, column: c_int) -> Result<Option<&[u8]>, String> {
+        const SQLITE_NULL: c_int = 5;
+        if unsafe { sqlite3_column_type(self.1, column) } == SQLITE_NULL {
+            return Ok(None);
+        }
+        self.blob(column).map(Some)
+    }
+
+    fn blob(&self, column: c_int) -> Result<&[u8], String> {
+        // The borrow prevents stepping or finalizing while the row is in use.
+        let p = unsafe { sqlite3_column_blob(self.1, column) };
         if p.is_null() {
             return Err("missing history record".into());
         }
-        let size = unsafe { sqlite3_column_bytes(self.1, 0) };
-        Ok(Some(unsafe {
-            std::slice::from_raw_parts(p.cast(), size as usize)
-        }))
+        let size = unsafe { sqlite3_column_bytes(self.1, column) };
+        Ok(unsafe { std::slice::from_raw_parts(p.cast(), size as usize) })
     }
 }

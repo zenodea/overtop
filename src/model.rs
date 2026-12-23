@@ -1,18 +1,28 @@
 //! Shared observations. Unix seconds, byte counts, rates per second, percentages (not fractions).
 //! None always means unobserved, not zero. Never store command lines or captured content.
 macro_rules! record {
-    ($name:ident { $($field:ident: $ty:ty,)* } $(, $derived:ident)?) => {
+    ($name:ident { $($field:ident: $ty:ty,)* $(; $extra:ident: $ext:ty,)? } $(, $derived:ident)?) => {
         #[derive(Clone, Debug, Default, PartialEq)]
-        pub struct $name { $(pub $field: $ty,)* }
+        pub struct $name { $(pub $field: $ty,)* $(pub $extra: Option<$ext>,)? }
+        impl $name {
+            fn write_base(&self, buf: &mut Vec<u8>) { $(crate::codec::Value::write(&self.$field, buf);)* }
+        }
         impl crate::codec::Value for $name {
-            fn write(&self, buf: &mut Vec<u8>) { $(crate::codec::Value::write(&self.$field, buf);)* }
+            fn write(&self, buf: &mut Vec<u8>) {
+                self.write_base(buf);
+                $(self.$extra.write(buf);)?
+            }
             fn read(buf: &mut &[u8]) -> Option<Self> {
-                Some(Self { $($field: <$ty as crate::codec::Value>::read(buf)?,)* })
+                Some(Self {
+                    $($field: <$ty as crate::codec::Value>::read(buf)?,)*
+                    $($extra: if buf.is_empty() { None } else { Option::<$ext>::read(buf)? },)?
+                })
             }
             fn json(&self) -> String {
                 format!("{{{}}}", [
-                    $(format!("\"{}\":{}", stringify!($field), self.$field.json()),)*
-                    $(format!("\"{}\":{}", stringify!($derived), self.$derived().map(String::from).json()),)?
+                    $(format!("\"{}\":{}", stringify!($field), self.$field.json())),*
+                    $(, format!("\"{}\":{}", stringify!($extra), self.$extra.json()))?
+                    $(, format!("\"{}\":{}", stringify!($derived), self.$derived().map(String::from).json()))?
                 ].join(","))
             }
         }
@@ -58,12 +68,16 @@ record!(Snapshot {
     at: i64, hardware: Hardware, processes: Vec<Process>, interfaces: Vec<Interface>,
     connections: Vec<Connection>, access: Vec<Access>, sources: Vec<Source>, system: Vec<Metric>,
 });
+record!(ProcessMeta {
+    exe: String, user: String, ppid: u32, parent_start: Option<i64>,
+});
 // kind: privacy, network, process, system, log, detection, monitoring, action.
 // level: info, notice, warning, critical. action: started, stopped, opened, closed, ...
 record!(Event {
     at: i64, kind: String, action: String, level: String, resource: String,
     pid: Option<u32>, start: i64, app: String, title: String, detail: String,
     access_status: String, observed_since: Option<i64>,
+    ; process: ProcessMeta,
 }, category);
 
 impl Snapshot {
@@ -79,6 +93,18 @@ impl Snapshot {
     }
 }
 
+impl ProcessMeta {
+    pub fn new(p: &Process, parent_start: Option<i64>) -> Self {
+        Self {
+            exe: p.exe.clone(),
+            user: p.user.clone(),
+            ppid: p.ppid,
+            parent_start: parent_start
+                .filter(|&start| p.ppid != 0 && p.pid != p.ppid && start > 0 && start <= p.start),
+        }
+    }
+}
+
 impl Event {
     // Derive from stable rule identifiers so old recordings need no migration.
     pub fn category(&self) -> Option<&'static str> {
@@ -89,6 +115,13 @@ impl Event {
             ("detection", _) => Some("security"),
             _ => None,
         }
+    }
+
+    // Keep the original data column readable by older versions; extras live beside it.
+    pub(crate) fn encode_base(&self) -> Vec<u8> {
+        let mut data = b"OVL1".to_vec();
+        self.write_base(&mut data);
+        data
     }
 
     pub fn new(at: i64, kind: &str, action: &str, title: impl Into<String>) -> Self {

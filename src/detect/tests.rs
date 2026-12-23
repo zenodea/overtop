@@ -42,9 +42,11 @@ fn tick(engine: &mut Engine, s: &mut Snapshot) -> Vec<Event> {
 fn compares_only_after_baseline_and_preserves_duration() {
     let mut engine = Engine::new(&[]);
     let first = tick(&mut engine, &mut sample(100));
-    assert_eq!(first.len(), 2);
+    assert_eq!(first.len(), 3);
+    assert_eq!(first[0].kind, "process");
     assert_eq!(first[0].action, "observed");
-    assert_eq!(first[1].action, "first_seen");
+    assert_eq!(first[1].action, "observed");
+    assert_eq!(first[2].action, "first_seen");
     let mut s = sample(102);
     assert!(tick(&mut engine, &mut s).is_empty());
     assert_eq!(s.access[0].since, 100);
@@ -89,8 +91,13 @@ fn outage_and_sleep_are_not_exits_or_new_starts() {
     let mut wake = sample(200);
     wake.processes[0].start = 150;
     let events = tick(&mut engine, &mut wake);
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 3);
     assert!(events.iter().any(|e| e.action == "gap"));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.action.as_str(), "stopped" | "started"))
+    );
     assert!(events.iter().any(|e| e.action == "observed"));
 }
 
@@ -137,9 +144,71 @@ fn tracks_pid_reuse_and_ignores_own_children() {
 }
 
 #[test]
+fn lifecycle_keeps_identity_through_exec_reuse_and_gaps() {
+    let mut engine = Engine::new(&[]);
+    let mut s = sample(100);
+    s.source("Processes", "ok", "");
+    s.processes[0].ppid = 8;
+    s.processes[0].exe = "/bin/app".into();
+    s.processes[0].user = "501".into();
+    s.processes.push(Process {
+        pid: 8,
+        start: 12,
+        ..Process::default()
+    });
+    let first = tick(&mut engine, &mut s);
+    let meta = first[0].process.as_ref().unwrap();
+    assert_eq!((meta.ppid, meta.parent_start), (8, Some(12)));
+    assert_eq!(
+        first
+            .iter()
+            .find(|e| e.kind == "privacy")
+            .unwrap()
+            .process
+            .as_ref(),
+        Some(meta)
+    );
+    s.at += 2;
+    assert!(tick(&mut engine, &mut s).is_empty());
+    s.at += 2;
+    s.processes[0].exe = "/bin/other".into();
+    let changed = tick(&mut engine, &mut s);
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].action, "changed");
+    s.at += 2;
+    s.processes[0].start = 105;
+    s.processes[0].exe.clear();
+    let events = tick(&mut engine, &mut s);
+    let stopped = events
+        .iter()
+        .find(|e| e.kind == "process" && e.action == "stopped")
+        .unwrap();
+    assert_eq!((stopped.start, stopped.observed_since), (15, Some(100)));
+    let old = stopped.process.as_ref().unwrap();
+    assert_eq!((old.exe.as_str(), old.user.as_str()), ("/bin/other", "501"));
+    assert_eq!(old.parent_start, Some(12));
+    s.at += 2;
+    s.processes[1].start = 107;
+    let events = tick(&mut engine, &mut s);
+    let child = events
+        .iter()
+        .find(|e| e.kind == "process" && e.pid == Some(11))
+        .unwrap();
+    assert_eq!(child.process.as_ref().unwrap().parent_start, None);
+    s.at += 2;
+    s.sources.last_mut().unwrap().state = "unavailable".into();
+    s.processes.clear();
+    assert!(
+        !tick(&mut engine, &mut s)
+            .iter()
+            .any(|e| e.kind == "process")
+    );
+}
+
+#[test]
 fn history_and_same_process_only() {
     let history = tick(&mut Engine::new(&[]), &mut sample(100));
-    let mut engine = Engine::new(&history[..1]);
+    let mut engine = Engine::new(&history[..2]);
     let mut s = sample(104);
     s.processes.push(Process {
         pid: 12,
@@ -176,8 +245,14 @@ fn rolling_anomalies_require_history_and_thresholds_do_not_repeat() {
         tx_bps: Some(0),
         ..Interface::default()
     }];
-    for _ in 0..10 {
-        assert!(tick(&mut engine, &mut s).is_empty());
+    for i in 0..10 {
+        let events = tick(&mut engine, &mut s);
+        if i == 0 {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].action, "observed");
+        } else {
+            assert!(events.is_empty());
+        }
         s.at += 2;
     }
     // A short burst is not worth a word, and is not learned from either.
@@ -241,10 +316,10 @@ fn local_ip_list_exact_only_and_disabled_rules_preserve_other_events() {
     let mut engine = Engine::new(&[]);
     engine.update(&mut s, &cfg, &mut events);
     std::fs::remove_file(&path).unwrap();
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 3);
     assert_eq!(events[0].title, "untouched");
-    assert_eq!(events[1].action, "ip_match");
-    assert_eq!(events[1].resource, "2001:db8::1");
+    assert_eq!(events[2].action, "ip_match");
+    assert_eq!(events[2].resource, "2001:db8::1");
     cfg.detections = false;
     let mut disabled = sample(102);
     disabled.hardware.cpu = Some(100.);

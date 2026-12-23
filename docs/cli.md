@@ -44,6 +44,10 @@ All queries in this table accept `--at EPOCH` to select the **latest recorded sa
 
 `history` and `detections` accept `--category NAME` to narrow findings independently of severity. `performance` covers sustained CPU and upload thresholds or anomalies, `privacy` covers first observed access and simultaneous access and upload, `security` covers local IP list matches, and `monitoring` covers gaps, source changes and service events. `detections --category monitoring` selects monitoring records instead of the default detection kind. A category is not a verdict. Human tables and JSON (`category`) derive it from the rule, including for old recordings. Other events show `-` or JSON `null`; for raw privacy activity use `privacy history`.
 
+`history --kind process` distinguishes `observed` (baseline or coverage gap), `started`, `changed` (name, executable, user or parent observation) and `stopped` (no longer seen). These are samples, not an exec/exit audit: brief processes can be missed. `observed_since` starts at the first observation in that continuous run; `start` is the OS process start in Unix seconds. Check `(pid, start)` together; reuse inside the same second may be indistinguishable. `process` adds `{exe, user, ppid, parent_start}` on process and attributed events. Paths or users can be empty; `parent_start` is null unless the same sample contains a plausible parent. `--query` also searches path, user and parent PID. Legacy records without metadata have `process: null`.
+
+On first writable open, the recorder adds one nullable event column. No manual migration or history rewrite is needed. Older versions can still read and write the original records; downgrade by stopping the new recorder and restarting the old one. The extra column is ignored, not erased. Metadata follows the retention and clearing rules of the event that contains it.
+
 **Sample histories** require `--since`. They return the newest N stored samples in **chronological** order. Storage can thin older samples. Gaps must not be treated as zero usage.
 
 - `hardware --since …` → `[{"at":…, "hardware":…}, …]`

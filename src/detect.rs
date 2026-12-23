@@ -1,17 +1,22 @@
 //! Compare adjacent observations only. Loss of visibility is not evidence of a stop.
 use crate::model::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 mod rules;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Default, Eq)]
+#[derive(Clone, Default)]
 struct Owner {
     pid: Option<u32>,
     start: i64,
     app: String,
+    process: Option<Arc<ProcessMeta>>,
+    observed_since: i64,
 }
+
+impl Eq for Owner {}
 
 impl PartialEq for Owner {
     fn eq(&self, other: &Self) -> bool {
@@ -40,9 +45,22 @@ impl Owner {
             pid: self.pid,
             start: self.start,
             app: self.app.clone(),
+            process: self.process.as_deref().cloned(),
             resource: resource.into(),
             ..Event::new(at, kind, action, title)
         }
+    }
+
+    fn lifecycle(&self, at: i64, action: &str) -> Event {
+        let mut event = self.event(
+            at,
+            "process",
+            action,
+            "",
+            format!("{} {action}", self.label()),
+        );
+        event.observed_since = Some(self.observed_since);
+        event
     }
 
     fn label(&self) -> &str {
@@ -111,8 +129,8 @@ impl Frame {
         }
         Owner {
             pid,
-            start: 0,
             app: app.into(),
+            ..Owner::default()
         }
     }
 
@@ -181,42 +199,42 @@ impl Frame {
         events: &mut Vec<Event>,
     ) {
         let covered = prev.filter(|last| self.continuous(last, "Processes"));
+        let starts: HashMap<_, _> = processes.iter().map(|p| (p.pid, p.start)).collect();
         for p in processes {
             // Ignore this monitor's own helpers, not unrelated processes with similar names.
             if p.ppid == std::process::id() {
                 continue;
             }
+            let old = covered
+                .and_then(|last| last.processes.get(&p.pid))
+                .filter(|old| old.start == p.start);
             let owner = Owner {
                 pid: Some(p.pid),
                 start: p.start,
                 app: p.name.clone(),
+                process: Some(Arc::new(ProcessMeta::new(p, starts.get(&p.ppid).copied()))),
+                observed_since: old.map_or(self.at, |old| old.observed_since),
             };
-            if let Some(prev) = covered
-                && prev
-                    .processes
-                    .get(&p.pid)
-                    .is_none_or(|old| old.start != p.start)
-            {
-                events.push(owner.event(
+            match old {
+                None => events.push(owner.lifecycle(
                     self.at,
-                    "process",
-                    "started",
-                    "",
-                    format!("{} started", p.name),
-                ));
+                    if covered.is_some() {
+                        "started"
+                    } else {
+                        "observed"
+                    },
+                )),
+                Some(old) if old.app != owner.app || old.process != owner.process => {
+                    events.push(owner.lifecycle(self.at, "changed"));
+                }
+                _ => {}
             }
             self.processes.insert(p.pid, owner);
         }
         if let Some(prev) = covered {
             for (pid, old) in &prev.processes {
                 if self.processes.get(pid).is_none_or(|p| p.start != old.start) {
-                    events.push(old.event(
-                        self.at,
-                        "process",
-                        "stopped",
-                        "",
-                        format!("{} stopped", old.app),
-                    ));
+                    events.push(old.lifecycle(self.at, "stopped"));
                 }
             }
         }

@@ -135,6 +135,80 @@ fn wal_readonly_and_filters() {
 }
 
 #[test]
+fn lifecycle_mixed_versions_stream_filter_and_clear() {
+    let dir = Temp::new();
+    let cfg = Settings::default();
+    let legacy = Event::new(1, "process", "started", "old");
+    {
+        let store = dir.writer();
+        store.db.exec("DROP TABLE events", &[]).unwrap();
+        store
+            .db
+            .exec(
+                "CREATE TABLE events(at INTEGER, kind TEXT, level TEXT, data BLOB)",
+                &[],
+            )
+            .unwrap();
+        store
+            .db
+            .exec(
+                "INSERT INTO events VALUES(1,'process','info',?)",
+                &[Blob(&legacy.encode_base())],
+            )
+            .unwrap();
+    }
+    let reader = Store::open(&dir.path(), false).unwrap();
+    assert_eq!(
+        reader.events(0, 2, "", "", 2).unwrap(),
+        std::slice::from_ref(&legacy)
+    );
+    drop(reader);
+    let mut store = dir.writer();
+    let mut event = Event::new(2, "process", "started", "new");
+    event.process = Some(ProcessMeta {
+        exe: "/bin/Editor".into(),
+        user: "501".into(),
+        ppid: 90,
+        parent_start: Some(1),
+    });
+    assert_eq!(Event::decode(&event.encode()), Some(event.clone()));
+    store
+        .save(&snapshot(2), std::slice::from_ref(&event), &cfg)
+        .unwrap();
+    let reader = Store::open(&dir.path(), false).unwrap();
+    assert_eq!(
+        reader.events(0, 2, "", "", 2).unwrap(),
+        [event.clone(), legacy]
+    );
+    assert_eq!(
+        reader.events(0, 2, "process", "editor", 1).unwrap(),
+        [event.clone()]
+    );
+    let mut rows = reader
+        .db
+        .query("SELECT data FROM events WHERE at=2", &[])
+        .unwrap();
+    assert_eq!(rows.next_blob().unwrap().unwrap(), event.encode_base());
+    drop(rows);
+    let mut n = 0;
+    reader
+        .visit_events(0, 2, "process", |e| {
+            n += 1;
+            assert_eq!(e, event);
+            false
+        })
+        .unwrap();
+    assert_eq!(n, 1);
+    store
+        .db
+        .exec("UPDATE events SET process_meta=x'00' WHERE at=2", &[])
+        .unwrap();
+    assert!(reader.events(0, 2, "", "", 2).is_err());
+    store.clear("process").unwrap();
+    assert!(reader.events(0, 2, "", "", 2).unwrap().is_empty());
+}
+
+#[test]
 fn sampling_time_travel_and_cleanup() {
     let dir = Temp::new();
     let mut store = dir.writer();

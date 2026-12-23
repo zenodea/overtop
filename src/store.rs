@@ -4,7 +4,7 @@ mod compression;
 mod db;
 
 use crate::codec::Value;
-use crate::model::{Event, Settings, Snapshot};
+use crate::model::{Event, ProcessMeta, Settings, Snapshot};
 use db::{Db, Param::*};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::ErrorKind;
@@ -18,6 +18,20 @@ pub struct Store {
     write: bool,
     last_sample: Option<i64>,
     page_size: u64,
+    event_select: &'static str,
+}
+
+impl db::Statement<'_> {
+    fn next_event(&mut self) -> Result<Option<Event>, String> {
+        let Some(data) = self.next_blob()? else {
+            return Ok(None);
+        };
+        let mut event = Event::decode(data).ok_or("invalid event record")?;
+        if let Some(meta) = self.optional_blob(1)? {
+            event.process = Some(ProcessMeta::decode(meta).ok_or("invalid process metadata")?);
+        }
+        Ok(Some(event))
+    }
 }
 
 fn private_file(path: &Path, write: bool) -> std::io::Result<PathBuf> {
@@ -86,6 +100,21 @@ impl Store {
                 db.exec(sql, &[])?;
             }
         }
+        let has_meta =
+            || db.number("SELECT 1 FROM pragma_table_info('events') WHERE name='process_meta'");
+        if write && has_meta()?.is_none() {
+            db.transaction(|| {
+                if has_meta()?.is_none() {
+                    db.exec("ALTER TABLE events ADD COLUMN process_meta BLOB", &[])?;
+                }
+                Ok(())
+            })?;
+        }
+        let event_select = if write || has_meta()?.is_some() {
+            "SELECT data,process_meta FROM events"
+        } else {
+            "SELECT data,NULL FROM events"
+        };
         let last_sample = db.number("SELECT at FROM snapshots ORDER BY at DESC LIMIT 1")?;
         let page_size = db.number("PRAGMA page_size")?.ok_or("missing page size")? as u64;
         Ok(Self {
@@ -93,6 +122,7 @@ impl Store {
             write,
             last_sample,
             page_size,
+            event_select,
         })
     }
 
@@ -138,9 +168,16 @@ impl Store {
                 )?;
             }
             for e in events {
+                let meta = e.process.as_ref().map(Value::encode);
                 self.db.exec(
-                    "INSERT INTO events(at,kind,level,data) VALUES(?,?,?,?)",
-                    &[Int(e.at), Text(&e.kind), Text(&e.level), Blob(&e.encode())],
+                    "INSERT INTO events(at,kind,level,data,process_meta) VALUES(?,?,?,?,?)",
+                    &[
+                        Int(e.at),
+                        Text(&e.kind),
+                        Text(&e.level),
+                        Blob(&e.encode_base()),
+                        meta.as_deref().map_or(Null, Blob),
+                    ],
                 )?;
             }
             self.db
@@ -220,7 +257,41 @@ impl Store {
         category: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Event>, String> {
-        let mut sql = String::from("SELECT data FROM events WHERE at BETWEEN ? AND ?");
+        let query = query.to_lowercase();
+        let mut out = Vec::new();
+        if limit > 0 {
+            self.visit_filtered(since, until, kind, level, |e| {
+                if (category.is_none() || category == e.category())
+                    && (query.is_empty() || matches_query(&e, &query))
+                {
+                    out.push(e);
+                }
+                out.len() < limit
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// Visit newest first without collecting the range. Return false to stop early.
+    pub fn visit_events(
+        &self,
+        since: i64,
+        until: i64,
+        kind: &str,
+        visit: impl FnMut(Event) -> bool,
+    ) -> Result<(), String> {
+        self.visit_filtered(since, until, kind, "", visit)
+    }
+
+    fn visit_filtered(
+        &self,
+        since: i64,
+        until: i64,
+        kind: &str,
+        level: &str,
+        mut visit: impl FnMut(Event) -> bool,
+    ) -> Result<(), String> {
+        let mut sql = format!("{} WHERE at BETWEEN ? AND ?", self.event_select);
         let mut args = vec![Int(since), Int(until)];
         if !kind.is_empty() {
             sql.push_str(" AND kind=?");
@@ -232,19 +303,12 @@ impl Store {
         }
         sql.push_str(" ORDER BY at DESC,rowid DESC");
         let mut rows = self.db.query(&sql, &args)?;
-        let query = query.to_lowercase();
-        let mut out = Vec::new();
-        while out.len() < limit
-            && let Some(bytes) = rows.next_blob()?
-        {
-            let e = Event::decode(bytes).ok_or("invalid event record")?;
-            if (category.is_none() || category == e.category())
-                && (query.is_empty() || matches_query(&e, &query))
-            {
-                out.push(e);
+        while let Some(e) = rows.next_event()? {
+            if !visit(e) {
+                break;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The closest event of a kind, at a time or on one side of it, that `keep` accepts.
@@ -255,14 +319,14 @@ impl Store {
         forward: bool,
         keep: impl Fn(&Event) -> bool,
     ) -> Result<Option<Event>, String> {
-        let sql = if forward {
-            "SELECT data FROM events WHERE kind=? AND at >= ? ORDER BY at"
+        let direction = if forward {
+            ">= ? ORDER BY at"
         } else {
-            "SELECT data FROM events WHERE kind=? AND at <= ? ORDER BY at DESC"
+            "<= ? ORDER BY at DESC"
         };
-        let mut rows = self.db.query(sql, &[Text(kind), Int(at)])?;
-        while let Some(bytes) = rows.next_blob()? {
-            let e = Event::decode(bytes).ok_or("invalid event record")?;
+        let sql = format!("{} WHERE kind=? AND at {direction}", self.event_select);
+        let mut rows = self.db.query(&sql, &[Text(kind), Int(at)])?;
+        while let Some(e) = rows.next_event()? {
             if keep(&e) {
                 return Ok(Some(e));
             }
@@ -346,7 +410,7 @@ impl Store {
         db.exec("PRAGMA trusted_schema=OFF", &[])?;
         db.exec(
             "INSERT INTO events(at,kind,level,data) VALUES(?,'action','info',?)",
-            &[Int(event.at), Blob(&event.encode())],
+            &[Int(event.at), Blob(&event.encode_base())],
         )
     }
 
@@ -390,6 +454,11 @@ fn matches_query(e: &Event, query: &str) -> bool {
     .iter()
     .any(|s| s.to_lowercase().contains(query))
         || e.pid.is_some_and(|pid| pid.to_string().contains(query))
+        || e.process.as_ref().is_some_and(|p| {
+            p.exe.to_lowercase().contains(query)
+                || p.user.to_lowercase().contains(query)
+                || p.ppid.to_string().contains(query)
+        })
 }
 
 #[cfg(test)]
