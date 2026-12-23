@@ -42,6 +42,22 @@ fn snapshot(at: i64) -> Snapshot {
 }
 
 #[test]
+fn category_filters_before_limit_and_ignores_misleading_titles() {
+    let dir = Temp::new();
+    let mut db = dir.writer();
+    let events = [
+        Event::new(10, "detection", "ip_match", "Remote match"),
+        Event::new(11, "detection", "threshold", "security"),
+    ];
+    db.save(&snapshot(11), &events, &Settings::default())
+        .unwrap();
+    let rows = db
+        .filtered_events((0, 11), "detection", "", "", Some("security"), 1)
+        .unwrap();
+    assert_eq!(rows, events[..1]);
+}
+
+#[test]
 fn wal_readonly_and_filters() {
     let dir = Temp::new();
     let path = dir.path();

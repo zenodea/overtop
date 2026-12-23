@@ -159,10 +159,11 @@ pub(super) fn source(s: &Source) -> String {
 
 pub(super) fn event(e: &Event) -> String {
     clean(&format!(
-        "{} {:<8} {:<10} {:<12} {:>7} {}  {}  {}  {}",
+        "{} {:<8} {:<10} {:<12} {:<12} {:>7} {}  {}  {}  {}",
         e.at,
         e.level,
         e.kind,
+        e.category().unwrap_or("-"),
         e.action,
         number(e.pid),
         e.app,

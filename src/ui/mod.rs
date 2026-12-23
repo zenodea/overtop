@@ -780,6 +780,9 @@ impl App {
                 self.ask(Prompt::Filter(None));
                 self.input = self.query.clone();
             }
+            Char('f') if (self.page, self.tab) == (HISTORY, 1) => {
+                self.ask(Prompt::Filter(Some((1, "Category"))));
+            }
             Char('f') if !columns::keys(tabs(self.page)[self.tab]).is_empty() => {
                 self.ask(Prompt::Column);
             }
@@ -802,7 +805,7 @@ impl App {
                 {
                     self.view.live.forget(&e);
                     let all = self.update.events.iter();
-                    let same = all.filter(|o| o.kind == e.kind && o.title == e.title);
+                    let same = all.filter(|o| o.category() == e.category() && o.title == e.title);
                     self.dismissed.extend(same.cloned());
                     self.ready = None;
                     self.message = "Dismissed here · still in the saved history".into();

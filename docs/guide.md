@@ -20,7 +20,7 @@ History starts when the recorder starts. It cannot reconstruct activity while st
 | `4` | System: CPU cores, load, temperatures, memory, and how full and busy each local drive is |
 | `5` | Privacy: device use over the last ten minutes, what each sense can see, and who used it |
 | `6` | Graphs: CPU, memory, GPU and traffic over time, and the busiest apps |
-| `a` | All that happened, by category, including process lifetimes and monitoring gaps. Findings carry evidence and severity; `d` dismisses one for this UI session only |
+| `a` | All that happened, by category, including process lifetimes and monitoring gaps. In Findings, `f` filters by category (performance, privacy, security or monitoring), `Esc` clears the filter, and `d` dismisses one finding for this UI session only |
 | `,` | Settings, storage and coverage. `Enter` toggles or edits a value, `Esc` goes back |
 
 - `H` / `L`, `Tab` / `Shift-Tab` or `gt` / `gT` change tabs, and `s` moves to the next section of a tab. `j` / `k`, arrows and the mouse wheel move by row, `Ctrl-D` / `Ctrl-U` by half a page, `Ctrl-F` / `Ctrl-B` by a page, `gg` / `G` to the ends; `zt`, `zz` and `zb` place the current row. `?` lists all keys and `q` quits the UI.
