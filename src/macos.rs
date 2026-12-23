@@ -28,6 +28,10 @@ pub struct Collector {
 }
 
 impl Collector {
+    pub(crate) fn destinations(&self) -> &DestinationTick {
+        &self.network.destinations
+    }
+
     pub fn sample(&mut self, s: &mut Snapshot, cfg: &Settings, events: &mut Vec<Event>) {
         let now = Instant::now();
         let elapsed = self

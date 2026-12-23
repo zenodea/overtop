@@ -369,7 +369,11 @@ pub fn daemon() -> Result<(), String> {
             s.source(SETTINGS, "partial", &broken);
         }
         engine.update(&mut s, &cfg, &mut events);
-        db.save(&s, &events, &cfg)?;
+        #[cfg(target_os = "macos")]
+        let destinations = collectors.host.destinations();
+        #[cfg(target_os = "linux")]
+        let destinations = &collectors.network.destinations;
+        db.save_with_destinations(&s, &events, &cfg, destinations)?;
         events.clear();
         if let Some(server) = &server {
             *server.data.write().unwrap() = Arc::new(s.encode());

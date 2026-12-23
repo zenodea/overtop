@@ -120,6 +120,26 @@ pub(super) fn interface(i: &Interface) -> String {
     ))
 }
 
+pub(super) const DESTINATIONS: &str = "Observed peer sockets only; bytes are partial counter deltas (- = unknown). New sightings are not confirmed opens.\nFIRST      LAST       SAMPLES    ROWS NEW      DOWN        UP  RX/TX READINGS  SCOPE       NET  PEER  APP";
+
+pub(super) fn destination(d: &Destination) -> String {
+    clean(&format!(
+        "{:<10} {:<10} {:>7} {:>7} {:>3} {:>9} {:>9}  {:>14}  {:<11} {}  {}  {}",
+        d.first_seen,
+        d.last_seen,
+        d.samples,
+        d.observations,
+        d.first_sightings,
+        size(d.rx_bytes),
+        size(d.tx_bytes),
+        format!("{}/{}", d.rx_observations, d.tx_observations),
+        d.scope,
+        d.protocol,
+        d.remote,
+        if d.app.is_empty() { "-" } else { &d.app }
+    ))
+}
+
 pub(super) fn connection(c: &Connection) -> String {
     clean(&format!(
         "{} {:<12} {:>7} {:<15} {:>10} {:>10}  {}  {}  {}",

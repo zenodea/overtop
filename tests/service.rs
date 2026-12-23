@@ -40,6 +40,47 @@ impl Session {
     }
 }
 #[test]
+fn destination_query_is_read_only_and_escapes_app_names() {
+    use overtop::{model::*, store::Store};
+    let home = std::env::temp_dir().join(format!("ovl-peers-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let s = Session { home, child: None };
+    let path = s.home.join("history.sqlite3");
+    let cmd = [
+        "network",
+        "destinations",
+        "--at",
+        "100000",
+        "--limit",
+        "101",
+    ];
+    assert!(!s.cmd(&cmd).output().unwrap().status.success());
+    assert!(!path.exists());
+    let mut db = Store::open(&path, true).unwrap();
+    for (at, name) in [(100, "old"), (100000, "bad\x1b\n")] {
+        let sample = Snapshot {
+            at,
+            connections: vec![Connection {
+                app: name.into(),
+                protocol: "TCP".into(),
+                remote: "[::1]:443".into(),
+                tx_bps: Some(1200),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        db.save(&sample, &[], &Settings::default()).unwrap();
+    }
+    let json = s.json(&cmd);
+    assert!(json.contains(r#""app":"bad\u001b\u000a""#));
+    assert!(json.contains(r#""tx_bytes":null"#) && !json.contains("old"));
+    let out = s.cmd(&cmd).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("bad��") && text.contains("loopback") && !text.contains('\x1b'));
+}
+
+#[test]
 fn ephemeral_then_persistent_and_readable_after_exit() {
     let home = std::env::temp_dir().join(format!("ovl-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&home).unwrap();

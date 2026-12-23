@@ -80,6 +80,19 @@ record!(Connection {
     protocol: String, local: String, remote: String, state: String, pid: Option<u32>, app: String,
     rx_bps: Option<u64>, tx_bps: Option<u64>, since: i64,
 });
+// Separate from Connection: keep OVL1 snapshots and the live socket compatible.
+record!(DestinationTick {
+    at: i64, previous: Option<i64>, peers: Vec<Peer>,
+});
+record!(Peer {
+    app: String, protocol: String, remote: String, since: i64,
+    rx_bytes: Option<u64>, tx_bytes: Option<u64>,
+});
+record!(Destination {
+    app: String, protocol: String, remote: String, scope: String,
+    first_seen: i64, last_seen: i64, samples: u64, observations: u64, first_sightings: u64,
+    rx_bytes: Option<u64>, tx_bytes: Option<u64>, rx_observations: u64, tx_observations: u64,
+});
 // Only include observed sessions or grants. status: streaming, open, granted, or unknown.
 record!(Access {
     resource: String, status: String, pid: Option<u32>, app: String, device: String, source: String,

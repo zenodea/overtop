@@ -38,6 +38,7 @@ struct Seen {
 
 #[derive(Default)]
 pub struct Collector {
+    pub(crate) destinations: DestinationTick,
     sampled: Option<Instant>,
     interfaces: HashMap<String, Interface>,
     sockets: HashMap<Socket, Seen>,
@@ -55,6 +56,7 @@ impl Collector {
             .sampled
             .replace(now)
             .map_or(0.0, |t| (now - t).as_secs_f64());
+        self.destinations = DestinationTick::new(s.at, self.destinations.at, cfg.interval);
         self.interfaces(s, elapsed, cfg.detailed);
         self.sockets(s, elapsed, cfg.detailed);
         if cfg.detailed {
@@ -169,6 +171,13 @@ impl Collector {
             }
             let (connection, seen) =
                 observe(&key, state, previous.get(&key), bytes, owner, s.at, elapsed);
+            let counters = |b: Bytes| [b.rx, b.tx];
+            let before = previous.get(&key).filter(|old| old.owner == seen.owner);
+            self.destinations.observe(
+                &connection,
+                bytes.map(counters),
+                before.and_then(|old| old.bytes).map(counters),
+            );
             self.sockets.insert(key, seen);
             s.connections.push(connection);
         }

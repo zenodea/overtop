@@ -2,12 +2,13 @@
 //! WAL readers see either the previous commit or the complete new observation.
 mod compression;
 mod db;
+mod destinations;
 mod graphs;
 
 pub(crate) use graphs::GraphBucket;
 
 use crate::codec::Value;
-use crate::model::{Event, ProcessMeta, Settings, Snapshot};
+use crate::model::{DestinationTick, Event, ProcessMeta, Settings, Snapshot};
 use db::{Db, Param::*};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::ErrorKind;
@@ -100,6 +101,7 @@ impl Store {
                 "CREATE INDEX IF NOT EXISTS graph_expiry ON graph_buckets(expires)",
                 // Age, budget and explicit clears also work when using an older writer.
                 "CREATE TRIGGER IF NOT EXISTS forget_graph AFTER DELETE ON snapshots BEGIN DELETE FROM graph_buckets WHERE at=OLD.at; END",
+                "CREATE TABLE IF NOT EXISTS destination_samples(at INTEGER PRIMARY KEY, data BLOB NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS events(at INTEGER NOT NULL, kind TEXT NOT NULL, level TEXT NOT NULL, data BLOB NOT NULL)",
                 "CREATE INDEX IF NOT EXISTS chronology ON events(at)",
                 "CREATE INDEX IF NOT EXISTS category ON events(kind,at)",
@@ -134,6 +136,16 @@ impl Store {
     }
 
     pub fn save(&mut self, s: &Snapshot, events: &[Event], cfg: &Settings) -> Result<(), String> {
+        self.save_with_destinations(s, events, cfg, &DestinationTick::default())
+    }
+
+    pub(crate) fn save_with_destinations(
+        &mut self,
+        s: &Snapshot,
+        events: &[Event],
+        cfg: &Settings,
+        tick: &DestinationTick,
+    ) -> Result<(), String> {
         if !self.write {
             return Err("history is read-only".into());
         }
@@ -147,6 +159,12 @@ impl Store {
                     "privacy" | "detection" | "monitoring" | "action"
                 )
             });
+        if !tick.peers.is_empty() && tick.at != at {
+            return Err("destination sample time mismatch".into());
+        }
+        let destinations = (cfg.network && !tick.peers.is_empty())
+            .then(|| compression::pack(&tick.encode()))
+            .transpose()?;
         let data = sample.then(|| compression::pack(&s.encode())).transpose()?;
         let since = at.saturating_sub((cfg.retention_days as i64).saturating_mul(DAY));
         self.db.transaction(|| {
@@ -177,6 +195,12 @@ impl Store {
                 self.last_sample.unwrap_or(at)
             };
             self.record_graph(s, anchor)?;
+            if let Some(data) = &destinations {
+                self.db.exec(
+                    "INSERT OR REPLACE INTO destination_samples(at,data) VALUES(?,?)",
+                    &[Int(at), Blob(data)],
+                )?;
+            }
             for e in events {
                 let meta = e.process.as_ref().map(Value::encode);
                 self.db.exec(
@@ -196,6 +220,10 @@ impl Store {
                 .exec("DELETE FROM snapshots WHERE at < ?", &[Int(since)])?;
             self.db
                 .exec("DELETE FROM events WHERE at < ?", &[Int(since)])?;
+            self.db.exec(
+                "DELETE FROM destination_samples WHERE at < ?",
+                &[Int(since)],
+            )?;
             self.prune(cfg.budget_gib.saturating_mul(1 << 30))
         })?;
         if sample {
@@ -219,12 +247,12 @@ impl Store {
             if used as u64 <= pages {
                 return Ok(());
             }
-            // Walk both time indexes, never materializing or sorting the whole DB.
-            let batch = self.db.number("SELECT at FROM snapshots UNION ALL SELECT at FROM events ORDER BY at LIMIT 1 OFFSET 255")?;
+            // Walk time indexes, never materializing or sorting the whole DB.
+            let batch = self.db.number("SELECT at FROM snapshots UNION ALL SELECT at FROM events UNION ALL SELECT at FROM destination_samples ORDER BY at LIMIT 1 OFFSET 255")?;
             let cutoff = match batch {
                 Some(t) => Some(t),
                 None => self.db.number(
-                    "SELECT at FROM snapshots UNION ALL SELECT at FROM events ORDER BY at LIMIT 1",
+                    "SELECT at FROM snapshots UNION ALL SELECT at FROM events UNION ALL SELECT at FROM destination_samples ORDER BY at LIMIT 1",
                 )?,
             };
             let Some(t) = cutoff else { return Ok(()) };
@@ -232,6 +260,8 @@ impl Store {
                 .exec("DELETE FROM snapshots WHERE at <= ?", &[Int(t)])?;
             self.db
                 .exec("DELETE FROM events WHERE at <= ?", &[Int(t)])?;
+            self.db
+                .exec("DELETE FROM destination_samples WHERE at <= ?", &[Int(t)])?;
         }
     }
 
@@ -424,7 +454,7 @@ impl Store {
         )
     }
 
-    /// Category clears affect events only. Full snapshots can span many categories.
+    /// Network clears also remove counter samples. Full snapshots span many categories.
     pub fn clear(&mut self, kind: &str) -> Result<(), String> {
         if !self.write {
             return Err("history is read-only".into());
@@ -433,6 +463,9 @@ impl Store {
         self.db.transaction(|| {
             if snapshots {
                 self.db.exec("DELETE FROM snapshots", &[])?;
+            }
+            if snapshots || kind == "network" {
+                self.db.exec("DELETE FROM destination_samples", &[])?;
             }
             match kind {
                 "all" => self.db.exec("DELETE FROM events", &[]),
