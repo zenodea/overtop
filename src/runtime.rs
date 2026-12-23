@@ -1,4 +1,6 @@
 //! One optional writer. The socket only sends a current observation; it cannot accept commands.
+mod fingerprints;
+
 use crate::{codec::Value, config, detect::Engine, model::*, store::Store};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -341,6 +343,7 @@ pub fn daemon() -> Result<(), String> {
     let mut db = Store::open(&config::db_path(), true)?;
     let mut collectors = Collectors::default();
     let mut engine = Engine::new(&read_history()?);
+    let mut fingerprints = fingerprints::Cache::default();
     let last = db.snapshot(now())?;
     let mut server: Option<Server> = None;
     let mut initial = Event::new(now(), "monitoring", "started", "Monitoring service started");
@@ -373,6 +376,7 @@ pub fn daemon() -> Result<(), String> {
         let destinations = collectors.host.destinations();
         #[cfg(target_os = "linux")]
         let destinations = &collectors.network.destinations;
+        fingerprints.update(&s, &mut events);
         db.save_with_destinations(&s, &events, &cfg, destinations)?;
         events.clear();
         if let Some(server) = &server {
