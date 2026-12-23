@@ -4,6 +4,7 @@ mod human;
 mod report;
 #[cfg(test)]
 mod tests;
+mod tree;
 
 use crate::{
     codec::{Value, quote},
@@ -25,6 +26,7 @@ Usage: overtop [COMMAND] [OPTIONS] [--json]
   hardware                   CPU, memory, disk, GPU and sensors
   processes [--sort FIELD]   cpu (default), ram, gpu, pid, upload, download, read, write
   inspect --pid N            One process (check start time for PID reuse)
+  tree --pid N [--start EPOCH]  Recorded ancestors and descendants (PID + start)
   privacy [active|history]   Open/streaming access or privacy events
   network [connections|listeners|bandwidth|history]
   system [logs]              System metrics or recorded log events
@@ -83,7 +85,9 @@ impl Query<'_> {
                 let data = report::run(&store, since, until, self.section, self.json)?;
                 return Ok(self.output(None, &[], data));
             }
-            let data = if let Some(kind) = self.event_kind {
+            let data = if self.command == "tree" {
+                tree::render(&store, since, until, self)?
+            } else if let Some(kind) = self.event_kind {
                 let events = store.filtered_events(
                     (since, until),
                     kind,

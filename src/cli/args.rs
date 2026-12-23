@@ -8,6 +8,7 @@ pub(super) struct Query<'a> {
     pub range: Option<(i64, i64)>,
     pub limit: usize,
     pub pid: u32,
+    pub start: Option<i64>,
     pub query: &'a str,
     pub sort: &'a str,
     pub event_kind: Option<&'a str>,
@@ -55,7 +56,7 @@ impl<'a> Query<'a> {
             let value = match arg {
                 "--json" | "--security" | "--privacy" | "--new-apps" | "--network" => "",
                 "--pid" | "--limit" | "--query" | "--sort" | "--kind" | "--category"
-                | "--severity" | "--at" | "--since" => args
+                | "--severity" | "--at" | "--since" | "--start" => args
                     .next()
                     .filter(|s| !s.is_empty() && !s.starts_with("--"))
                     .ok_or_else(|| format!("missing value for {arg}"))?,
@@ -86,6 +87,7 @@ impl<'a> Query<'a> {
         };
         let event_kind = match cmd {
             "history" => Some(get("--kind").or(category_kind).unwrap_or("")),
+            "tree" => Some("process"),
             "privacy history" => Some("privacy"),
             "network history" => Some("network"),
             "detections" => Some(category_kind.unwrap_or("detection")),
@@ -98,6 +100,7 @@ impl<'a> Query<'a> {
             "report" => "--since --at --security --privacy --new-apps --network",
             "hardware" => "--at --since --limit",
             "inspect" => "--at --pid --since --limit",
+            "tree" => "--at --pid --start --since --limit",
             "processes" => "--at --sort --query --limit",
             "network bandwidth" => "--at --since --query --limit",
             "privacy active" | "network connections" | "network listeners" | "system" => {
@@ -135,11 +138,15 @@ impl<'a> Query<'a> {
             .ok()
             .filter(|n| (1..=max).contains(n))
             .ok_or_else(|| format!("--limit must be 1..{max}"))?;
-        let pid = if cmd == "inspect" {
+        let start = get("--start").map(epoch).transpose()?;
+        if start.is_some_and(|s| s == 0 || s > until) {
+            return Err("--start must be positive and no later than the range end".into());
+        }
+        let pid = if matches!(cmd, "inspect" | "tree") {
             get("--pid")
                 .and_then(|s| s.parse().ok())
                 .filter(|n| *n > 0)
-                .ok_or("inspect requires --pid with a positive process ID")?
+                .ok_or_else(|| format!("{cmd} requires --pid with a positive process ID"))?
         } else {
             0
         };
@@ -184,6 +191,7 @@ impl<'a> Query<'a> {
             range,
             limit,
             pid,
+            start,
             query: get("--query").unwrap_or(""),
             sort,
             event_kind,
