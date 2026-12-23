@@ -95,7 +95,7 @@ impl<'a> Query<'a> {
             _ => None,
         };
         let allowed = match cmd {
-            "help" | "config" | "service" => "",
+            "help" | "config" | "service" | "service status" => "",
             "status" | "doctor" => "--at",
             "report" => "--since --at --security --privacy --new-apps --network",
             "hardware" => "--at --since --limit",

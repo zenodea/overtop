@@ -60,6 +60,13 @@ fn socket_path() -> PathBuf {
     config::db_path().with_extension("sock")
 }
 fn read_daemon(interval: u64) -> Result<Option<Snapshot>, String> {
+    checked_daemon(interval, |_| true)
+}
+
+pub(crate) fn checked_daemon(
+    interval: u64,
+    verify: impl FnOnce(&UnixStream) -> bool,
+) -> Result<Option<Snapshot>, String> {
     let mut socket = match UnixStream::connect(socket_path()) {
         Ok(socket) => socket,
         Err(e)
@@ -72,6 +79,9 @@ fn read_daemon(interval: u64) -> Result<Option<Snapshot>, String> {
         }
         Err(e) => return Err(format!("Cannot connect to monitoring service: {e}")),
     };
+    if !verify(&socket) {
+        return Err("Monitoring socket does not belong to the managed daemon".into());
+    }
     socket
         .set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| e.to_string())?;
